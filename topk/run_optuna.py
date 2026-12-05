@@ -258,7 +258,7 @@ def main():
         del df
 
     if not args.no_summary:
-        auto_summarize(output_dir)
+        auto_summarize(cfg)
 
 
 if __name__ == '__main__':

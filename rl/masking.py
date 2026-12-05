@@ -49,6 +49,14 @@ def level_masks(n, num_edges, level, n_steps=20, generator=None):
     return masks_for_counts(torch.full((n,), k, dtype=torch.long), num_edges, generator)
 
 
+def topk_masks(scores, k):
+    """(n, E) bool masks keeping each row's k highest-scoring edges (the top-K personal rule when scores = |raw FC|)."""
+    mask = torch.zeros(scores.shape, dtype=torch.bool, device=scores.device)
+    if k > 0:
+        mask.scatter_(1, scores.topk(k, dim=1).indices, True)
+    return mask
+
+
 def masked_batch(edge_vals, mask, edge_list, num_nodes, demographics, y=None, eid=None):
     """Batched GATv2 graph (`edge_attr` format, as graphs.build_graphs(graph_format='edge_attr')) from masks.
 

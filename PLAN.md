@@ -306,14 +306,14 @@ Why: the proposal's main method. An RL agent prunes each subject's FC graph so t
 |---|---|
 | Episode | Iterative pruning. Each step removes 5% of the *original* edge count; max 20 removal steps (100% → 0%). Kept counts `k_t = max(1, floor((20−t)·E/20))` (0 at t=20) are computed in integer arithmetic. FC55 removes 74 or 75 edges per step. |
 | Stopping | Learned **STOP** action, so the amount of sparsity is personalised. Episodes end on STOP or at 0 edges. STOP is allowed at step 0. |
-| Reward | Prediction performance only, no sparsity term. `r_t = e_t − e_{t+1}` per removal (e = squared error of the frozen predictor on the scaled target); STOP gives 0. Return = `e_0 − e_stop`, which is relative to the subject's own full-graph error and cancels subject difficulty. (Comparing with the previous step's error would telescope to a policy-independent constant under prune-to-0; with STOP it does not.) |
+| Reward | **Changed 2026-12-05 (user decision): `r_t = (e_t − e_{t+1}) + λ·m_t/E`** per removal (m_t = edges removed, E = original edges; `rl.sparsity_lambda`, swept over {0.005, 0.01, 0.02, 0.04}); STOP gives 0; return = `(e_0 − e_stop) + λ·(1 − keep)`. See "Change (2026-12-05)". Originally: prediction performance only, no sparsity term. `r_t = e_t − e_{t+1}` per removal (e = squared error of the frozen predictor on the scaled target); STOP gives 0. Return = `e_0 − e_stop`, which is relative to the subject's own full-graph error and cancels subject difficulty. (Comparing with the previous step's error would telescope to a policy-independent constant under prune-to-0; with STOP it does not.) |
 | Reward predictor | GATv2 (`GATv2Net`, unchanged), frozen during RL, trained with **mask augmentation**: per graph, a keep level drawn uniformly from {0, 5, …, 100}% and that many edges kept uniformly at random. **Default (2026-11-23): fixed architecture, no Optuna** (`rl.gnn_tuning: fixed`, the `configs/topk_gat.yaml` values). Optional `rl.gnn_tuning: optuna` uses the same setup as `topk_gat_optuna` (search space, trials, seed 0, TPE). Early stopping (and the Optuna objective) uses val MSE on fixed, level-stratified random masks. |
 | Data split | Seed-0 70/15/15 split (the same as top-K Optuna). Train is split **50/50: half A trains the predictor, half B trains the agent**. Preprocessors are fit on the full train split. |
 | State | Current pruned graph (z-scored edge values), step t, and demographics. Node input = node-ID embedding only. Demographics and t/n_steps are **not** node features (changed 2026-11-22, see below): each trunk builds a context `[projected demo, t/n_steps]` used only at the heads. |
 | Policy | Actor: GATv2 trunk → per-edge removal logit from a symmetric MLP `[h_i+h_j, h_i⊙h_j, w_ij, demo, t]`; STOP logit from pooled graph ⊕ demographics ⊕ t. Critic: separate GATv2 trunk → V(s). The m edges to remove are sampled without replacement (Plackett–Luce, Gumbel-top-m). Greedy action = STOP if p ≥ 0.5, else remove the top-m. |
-| PPO | Critic + GAE (**γ = 0.9**, λ = 0.95), clip 0.2, standard defaults, checked by hand (no Optuna over PPO). Checkpoint = best greedy val MSE on stopped graphs under the frozen predictor. (γ was first 1; changed 2026-11-21, see below.) |
+| PPO | Critic + GAE (**γ = 0.9**, λ = 0.95), clip 0.2, standard defaults, checked by hand (no Optuna over PPO). Checkpoint = best greedy val objective `MSE − λ·(1 − keep)` on stopped graphs under the frozen predictor (= val MSE when λ = 0; was val MSE until 2026-12-05). 4,096 subjects per iteration (was 1,024) and patience 10 evaluations (was 20) (2026-12-05). (γ was first 1; changed 2026-11-21, see below.) |
 | Final GNN | Fresh GATv2 trained on **agent-stopped graphs** (one per subject, at its own STOP point) of all train subjects. Fixed architecture by default, or the same Optuna setup as top-K with `rl.gnn_tuning: optuna` (same switch as the predictor). Test is reported once. |
-| Scope | FC55 × {GF, DSST} |
+| Scope | FC55 × GF (DSST dropped 2026-12-05: driven by demographics). First run: FC55 × {GF, DSST} |
 
 Stages / CLIs (outputs in `{output_dir}/{FC}/{TEST}/{predictor,agent,final}/`, output_dir `/scratch/bng/cartbind/data/RL_outputs/rl_ppo`):
 1. `rl/predictor.py`: mask-augmented GATv2 on half A (fixed or Optuna)
@@ -327,8 +327,66 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] `rl/` package + `configs/rl.yaml` + tests (2026-11-21). 70 fast tests pass, plus the slow toy test (`pytest -m slow`). The 2 failures that remain were there before: `test_tuning.py::test_base_config_inheritance` and `test_topk_optuna_pipeline.py::test_optuna_sweep_end_to_end` still expect the old `configs/topk_optuna.yaml` scope (`keep_fracs`, `masks: [personal, shared]`) from before commit 303c8cf.
 - [x] Fixed-architecture GNN option for stages 1 and 3, made the default (2026-11-23, see below). 74 fast tests pass locally (`~/miniconda3/bin/python -m pytest tests`)
 - [x] Timing of the whole run and of each component (2026-11-23, see below). 77 fast tests pass
-- [ ] Cluster smoke test (`--max-subjects 2000`), checking GPU memory and time per iteration
-- [ ] FC55 × GF, then DSST
+- [x] Cluster smoke test and first full run, FC55 × {GF, DSST}, λ = 0, lr 0.005 (2026-11-24). Results in `code_outputs/rl_ppo/`. GF agent STOPs at step 0 (see 2026-12-05)
+- [x] Sparsity term, λ dirs, val-objective checkpoint, STOP-collapse logging, top-|FC| predictor diagnostic, GATv2 lr 0.001, aggregate-only repo export + participant-data rule (2026-12-05). 99 fast tests pass (the two older failures now pass too), plus `pytest -m slow`
+- [ ] lr check on the cluster: `python topk/run_sweep.py --config configs/topk_gat.yaml --tests GF --keep 1.0 --seeds 1 3 4` should give R² ≈ 0.095 (no collapse). If not, stop and discuss
+- [ ] Full GF top-K GAT sweep at lr 0.001 (6 levels × seeds 0–4) → `topk_gat_lr1e-3`
+- [ ] RL smoke test with λ = 0.02 (`--max-subjects 2000`): keep < 1, `p_stop_t0` logged, outputs in `lam0.02/`, GPU memory OK and seconds per iteration (`log.csv`) with 4,096 subjects per iteration
+- [ ] RL v2: predictor once, then agent + final for λ ∈ {0.005, 0.01, 0.02, 0.04}, then compare the RL curve with top-K in `rl_vs_topk_FC55_GF.png`
+
+## Change (2026-12-05): sparsity term, lr 0.001, GF only, aggregate-only repo export (user decisions)
+**Why.** First full run (2026-11-24), FC55 × GF: the agent learned to STOP at step 0 (test keep 0.9998, mean stop step 0.004; 2 of 9,794 test subjects pruned to 0 edges). Final GNN test R² 0.0950 is effectively the full-graph model. Diagnosis:
+1. With a prediction-only reward and a frozen predictor trained to use every edge, removing edges loses information, so the expected error goes up. The agent can't see y, so STOP at once is close to optimal.
+2. The checkpoint (lowest greedy val MSE) also favoured "always STOP", which gives exactly the full-graph MSE.
+3. The STOP bias is learned quickly. After that there are few removal transitions, so the edge head gets little signal. Per-subject Δerror is mostly residual noise (R² ≈ 0.08).
+4. Lookahead is not the problem: STOP is compared with r + γV(s′) through the critic and GAE, so a short dip followed by a gain is counted. γ stays 0.9 (user confirmed).
+5. In the top-K GAT (lr 0.005) "80% > 100%" peak for GF, 3 of 5 seeds collapsed at keep 1.0 to demographics-only R² (~0.03). The healthy seeds (0.095–0.098) are about the same as 80%. Sparsity keeps GF performance about the same rather than improving it.
+
+So the claim to test: same R² with fewer edges, and better than top-|FC| at the same mean keep. That needs a sparsity term and an R²-vs-keep curve.
+
+**Decisions.**
+| Topic | Decision |
+|---|---|
+| Sparsity term | Linear, dense: each removal step gets `+ λ·m_t/E`; STOP 0; an episode earns `λ·(1 − keep)`. λ ≈ the scaled MSE (≈ R²) the agent may give up to remove every edge (full → empty costs GF ≈ 0.065). Alternatives considered: Lagrangian target keep (same term, λ adapted, non-stationary; maybe later), terminal-only bonus (discounted by γ^T, which penalises deep pruning), log-shaped, error-relative, ratio, and tolerance forms, edge-weighted cost (puts an |FC| prior in the reward). |
+| λ | Fixed sweep {0.005, 0.01, 0.02, 0.04}, one agent and one final GNN per λ, sharing one predictor |
+| Checkpoint | Greedy val objective `MSE − λ·(1 − keep)` (minus the greedy return) |
+| PPO batch | `subjects_per_iter` 1024 → 4096 (less noisy advantages; rollouts were 1.3 of 6.7 agent minutes), with **`patience` 20 → 10** (user decision): early stopping after 10 evals × 10 iterations × 4096 ≈ 410k episodes without val-objective improvement (first run: ≈ 205k). Each iteration is ~2–4× slower but moves the policy further; `minibatch_size` stays 1024 (the GPU-memory-limited setting) |
+| GATv2 lr | 0.005 → 0.001 in `configs/topk_gat.yaml` and `configs/rl.yaml` (predictor + final GNN, so they match). Check first on the collapsed runs (GF keep 1.0, seeds 1/3/4). The PPO policy lr (3e-4) is unchanged |
+| Seeds | Top-K rerun keeps seeds 0–4 (paired before/after comparison; seed 0 = RL split) |
+| Scope | GF only (`sweep.tests: [GF]` in both configs) |
+
+**Outputs (nothing old is overwritten).**
+- Top-K: `RL_outputs/topk_gat_lr1e-3/`.
+- RL: `RL_outputs/rl_ppo_v2/FC55/GF/{predictor, lam{λ}/agent, lam{λ}/final}` (`rl/setup.py:stage_dir`, `lambda_tag`, `lambda_runs`).
+- Old `topk_gat/`, `rl_ppo/` and the repo's `code_outputs/topk_gat`, `code_outputs/rl_ppo` are untouched.
+- `results.csv` / `metrics.json` gain `sparsity_lambda`.
+- `rl/summarize.py` iterates over λ:
+  - per-λ files: `keep_hist_`, `r2_by_keep_`, `edge_retention_`, `network_retention_`, `edge_ranking_{FC}_{TEST}_lam{λ}`;
+  - one `rl_vs_topk_{FC}_{TEST}.png` with the RL λ curve (final GNN and frozen predictor), top-K mean ± SD over seeds, and the frozen predictor on top-|FC| graphs;
+  - `timing.csv` gets a λ column.
+
+**Code.**
+- `rl/env.py`: `PruningEnv(sparsity_lambda=…)`, `sparsity_bonus`.
+- `rl/ppo.py`:
+  - rollout stats `error_return_mean`, `sparsity_return_mean`, `p_stop_t0` (mean P(STOP) on the full graph), `stop_frac_t0`;
+  - `greedy_metrics(..., sparsity_lambda)` adds `{prefix}objective`.
+- `rl/train_agent.py`: checkpoint on `val_objective` (state key `best_val_objective`). `learning_curves.png` is now 2×4, with return split into error and sparsity parts, the objective, and the STOP-at-step-0 panel.
+- `rl/predictor.py`: `r2_by_level.csv` has a `mask` column (random | topk). topk = personal top-|raw FC| (raw recovered from the edge scaler; `rl/masking.py:topk_masks`), a reference that doesn't depend on RL, under the same predictor.
+
+**Participant data (user rule).**
+- Never in the git repo: rule added to CLAUDE.md, `.gitignore` patterns, and a memory.
+- `common/export_results.py` is the only path into `code_outputs/{basename(output_dir)}/`. It runs after every RL / top-K auto-summary and `rl/summarize.py`; there is also a CLI. `paths.export_dir: code_outputs` is set in `configs/topk.yaml` (null = off; tests point it at tmp).
+  - Whitelist: `results.csv`, `best_params.csv`, `summary/*.csv|png`.
+  - Guard: ID-like columns, per-subject prediction columns, or 7-digit EID-like values abort the whole export.
+  - Files are copied unchanged. Low participant counts in aggregate tables are allowed (user decision): no IDs, no participant-level rows.
+  - Deviation from the plan: no "row count = n subjects" check. It collides with edge tables (e.g. FC21's 210 edges = 210 train subjects in the test data), so the whitelist and the column/value guards cover per-subject files instead.
+- `tests/test_no_participant_data.py` scans `code_outputs/`.
+- Audit: the tracked files hold no EIDs. The old `code_outputs/rl_ppo/summary/r2_by_keep_*.csv` have keep-level groups with n < 10 (GF n = 2). Kept: small groups are allowed (user decision).
+
+**Tests.**
+- `test_rl_env.py`: sparsity reward totals and per-step bonus, and a fast learning check that λ flips "STOP at once" (λ = 0, every edge is signal) to "prune all" (λ = 50).
+- `test_rl_pipeline.py`: λ = 0.02 then λ = 0 on a shared predictor, λ dirs, objective/log columns, summary per λ, export contents.
+- Top-K pipeline tests check the export. New `test_no_participant_data.py`.
 
 ## Change (2026-11-23): timing of the whole RL run and of each component (user request)
 - New `rl/timing.py`: `StageTimer` keeps `{stage_dir}/timing.json` = `{sections: {name: minutes}, total_minutes, sessions, started_at, finished_at}`. It is rewritten after every section and **accumulates across resumed sessions** (a resume adds to the previous times; `sessions` counts invocations). On CUDA it synchronizes before reading the clock. `--overwrite` deletes it with the other stage files.
@@ -381,5 +439,7 @@ python rl/final_gnn.py   --tests GF --max-subjects 2000 --max-epochs 5          
 python rl/predictor.py   --tests GF --set rl.gnn_tuning=optuna --n-trials 3              # Optuna instead (same for final_gnn.py)
 python rl/predictor.py --tests GF && python rl/train_agent.py --tests GF && python rl/final_gnn.py --tests GF   # full
 python rl/summarize.py                                                                    # re-summarize by hand
+python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0.02 && python rl/final_gnn.py --tests GF --set rl.sparsity_lambda=0.02   # one λ of the sweep (predictor shared)
+python common/export_results.py --config configs/rl.yaml                                 # aggregate-only copy into code_outputs/ (also runs after summaries)
 pytest tests && pytest -m slow                                                            # unit/pipeline + toy learning check
 ```

@@ -1,17 +1,19 @@
 """Stage 2: train the PPO pruning agent on half B of the train split, rewarded by the frozen stage-1 predictor.
 
 Each iteration runs one stochastic episode for `rl.ppo.subjects_per_iter` half-B subjects, computes GAE and does a
-clipped PPO update. Every `eval_every` iterations the greedy agent is evaluated on the val subjects (and on a same-size
-half-B subset, for the train/val gap); the checkpoint with the lowest val MSE on agent-stopped graphs (frozen predictor,
-scaled target) is kept, and training stops after `patience` evaluations without improvement.
+clipped PPO update. The reward includes the sparsity term λ·(edges removed)/E, λ = rl.sparsity_lambda (see rl/env.py).
+Every `eval_every` iterations the greedy agent is evaluated on the val subjects (and on a same-size half-B subset, for
+the train/val gap); the checkpoint with the lowest val objective = MSE − λ·(1 − keep) on agent-stopped graphs (frozen
+predictor, scaled target; minus the greedy return, so it is plain val MSE when λ = 0) is kept, and training stops
+after `patience` evaluations without improvement.
 
-Output in {output_dir}/{FC}/{TEST}/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
+Output in {output_dir}/{FC}/{TEST}/lam{λ}/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
 evaluations, incl. eval seconds), best.pt (policy), last.pt (resume state), config.yaml, plots/learning_curves.png,
 timing.json (minutes per component, accumulated across resumes), metrics.json (written last; val/test
 frozen-predictor metrics of the best agent, plus time_*_min). A run without metrics.json resumes from last.pt.
 
 Example:
-    python rl/train_agent.py --tests GF --max-subjects 2000 --iterations 20
+    python rl/train_agent.py --tests GF --max-subjects 2000 --iterations 20 --set rl.sparsity_lambda=0.02
 """
 import os
 import sys
@@ -36,7 +38,7 @@ from rl.env import PruningEnv
 from rl.policy import ActorCritic
 from rl.ppo import collect_rollout, greedy_metrics, ppo_update, run_greedy
 from rl.predictor import clear_stage
-from rl.setup import base_parser, get_device, load_cli_config, load_rl_data, stage_dir
+from rl.setup import base_parser, get_device, load_cli_config, load_rl_data, sparsity_lambda, stage_dir
 from rl.study import load_trained_gnn
 from rl.timing import TIMING_FILE, StageTimer
 from topk.run_sweep import append_row, free_memory, write_json
@@ -72,14 +74,19 @@ def truncate_csv(path, max_iteration):
 def plot_learning_curves(agent_dir):
     log = pd.read_csv(os.path.join(agent_dir, 'log.csv'))
     evals = pd.read_csv(os.path.join(agent_dir, 'evals.csv'))
-    fig, axes = plt.subplots(2, 3, figsize=(15, 8))
+    fig, axes = plt.subplots(2, 4, figsize=(20, 8))
+    ax = axes.flat[0]
+    for col, label in (('return_mean', 'total'), ('error_return_mean', 'error (e0 − e_stop)'),
+                       ('sparsity_return_mean', 'sparsity λ·(1 − keep)')):
+        ax.plot(log['iteration'], log[col], label=label)
+    ax.set_title('Episode return, rollouts')
+    ax.legend()
     panels = [
-        ('return_mean', 'Episode return (e0 − e_stop), rollouts', log),
         ('keep_frac_mean', 'Mean edges kept, rollouts', log),
         ('entropy', 'Entropy bonus term', log),
         ('approx_kl', 'Approx. KL per update', log),
     ]
-    for ax, (col, title, df) in zip(axes.flat, panels):
+    for ax, (col, title, df) in zip(axes.flat[1:], panels):
         ax.plot(df['iteration'], df[col])
         ax.set_title(title)
     ax = axes.flat[4]
@@ -89,9 +96,20 @@ def plot_learning_curves(agent_dir):
     ax.set_title('Greedy MSE (scaled target), frozen predictor')
     ax.legend()
     ax = axes.flat[5]
+    ax.plot(evals['iteration'], evals['val_objective'], label='val')
+    ax.plot(evals['iteration'], evals['train_objective'], label='half B')
+    ax.legend()
+    ax.set_title('Greedy objective MSE − λ·(1 − keep) (checkpoint)')
+    ax = axes.flat[6]
     ax.plot(evals['iteration'], evals['val_keep_frac_mean'], label='val')
     ax.plot(evals['iteration'], evals['train_keep_frac_mean'], label='half B')
     ax.set_title('Greedy mean edges kept')
+    ax.legend()
+    ax = axes.flat[7]
+    for col, label in (('p_stop_t0', 'mean P(STOP) on the full graph'), ('stop_frac_t0', 'fraction stopping at once')):
+        ax.plot(log['iteration'], log[col], label=label)
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_title('STOP at step 0, rollouts')
     ax.legend()
     for ax in axes.flat:
         ax.set_xlabel('PPO iteration')
@@ -105,6 +123,7 @@ def plot_learning_curves(agent_dir):
 def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iterations, timer):
     rl_cfg, ppo_cfg = cfg['rl'], cfg['rl']['ppo']
     seed, n_steps = rl_cfg['seed'], rl_cfg['n_steps']
+    lam = sparsity_lambda(cfg)
     os.makedirs(agent_dir, exist_ok=True)
     setup_start = time.perf_counter()
     with open(os.path.join(agent_dir, 'config.yaml'), 'w') as f:
@@ -115,7 +134,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     optimizer = torch.optim.Adam(policy.parameters(), lr=ppo_cfg['lr'])
     cpu_gen = torch.Generator().manual_seed(seed)
     dev_gen = torch.Generator(device=device).manual_seed(seed)
-    env = PruningEnv(predictor, data, n_steps)
+    env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
     agent_set, val_set = data.sets['train_agent'], data.sets['val']
     n_check = min(len(val_set), len(agent_set))
     check_idx = torch.randperm(len(agent_set), generator=torch.Generator().manual_seed(seed + 4))[:n_check]
@@ -124,7 +143,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     log_path, evals_path = os.path.join(agent_dir, 'log.csv'), os.path.join(agent_dir, 'evals.csv')
     last_path, best_path = os.path.join(agent_dir, 'last.pt'), os.path.join(agent_dir, 'best.pt')
 
-    state = {'iteration': 0, 'best_val_mse': float('inf'), 'best_iteration': 0, 'evals_since_best': 0}
+    state = {'iteration': 0, 'best_val_objective': float('inf'), 'best_iteration': 0, 'evals_since_best': 0}
     if os.path.exists(last_path):
         ckpt = torch.load(last_path, map_location=device, weights_only=False)
         policy.load_state_dict(ckpt['policy'])
@@ -134,7 +153,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
         state = ckpt['state']
         truncate_csv(log_path, state['iteration'])
         truncate_csv(evals_path, state['iteration'])
-        print(f"  Resuming from iteration {state['iteration']} (best val MSE {state['best_val_mse']:.4f})")
+        print(f"  Resuming from iteration {state['iteration']} (best val objective {state['best_val_objective']:.4f})")
     timer.add('setup', time.perf_counter() - setup_start)
 
     start = time.time()
@@ -157,12 +176,13 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                               'rollout_seconds': t1 - t0, 'update_seconds': t2 - t1})
 
         if it % ppo_cfg['eval_every'] == 0 or it == iterations:
-            val = greedy_metrics(run_greedy(policy, env, val_set, batch_size), val_set, y_pre, data.num_edges, 'val_')
+            val = greedy_metrics(run_greedy(policy, env, val_set, batch_size), val_set, y_pre, data.num_edges, 'val_',
+                                 lam)
             tr = greedy_metrics(run_greedy(policy, env, train_check, batch_size), train_check, y_pre, data.num_edges,
-                                'train_')
-            improved = val['val_mse'] < state['best_val_mse']
+                                'train_', lam)
+            improved = val['val_objective'] < state['best_val_objective']
             if improved:
-                state.update(best_val_mse=val['val_mse'], best_iteration=it, evals_since_best=0)
+                state.update(best_val_objective=val['val_objective'], best_iteration=it, evals_since_best=0)
                 torch.save(policy.state_dict(), best_path)
             else:
                 state['evals_since_best'] += 1
@@ -175,12 +195,13 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                 timer.add(name, seconds, save=False)
             timer.add('ppo_eval', eval_seconds)
             pending = dict.fromkeys(pending, 0.0)
-            print(f"  it {it}: return={roll.stats['return_mean']:.4f} keep={roll.stats['keep_frac_mean']:.2f} | "
-                  f"greedy val MSE={val['val_mse']:.4f} (full {val['val_mse_full']:.4f}) "
+            print(f"  it {it}: return={roll.stats['return_mean']:.4f} keep={roll.stats['keep_frac_mean']:.2f} "
+                  f"P(STOP|t=0)={roll.stats['p_stop_t0']:.2f} | greedy val obj={val['val_objective']:.4f} "
+                  f"MSE={val['val_mse']:.4f} (full {val['val_mse_full']:.4f}) "
                   f"R²={val['val_r2']:.4f} keep={val['val_keep_frac_mean']:.2f} | half B MSE={tr['train_mse']:.4f}"
                   f"{' *' if improved else ''} ({(time.time() - start) / 60:.1f}m)", flush=True)
             if state['evals_since_best'] >= ppo_cfg['patience']:
-                print(f"  Early stop: no val improvement in {ppo_cfg['patience']} evaluations")
+                print(f"  Early stop: no val-objective improvement in {ppo_cfg['patience']} evaluations")
                 break
 
     with timer.section('final_eval'):
@@ -189,9 +210,10 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
         metrics = {}
         for name in ('val', 'test'):
             metrics.update(greedy_metrics(run_greedy(policy, env, data.sets[name], batch_size), data.sets[name],
-                                          y_pre, data.num_edges, f'{name}_'))
+                                          y_pre, data.num_edges, f'{name}_', lam))
     timer.finish()
-    row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'best_iteration': state['best_iteration'],
+    row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam,
+           'best_iteration': state['best_iteration'],
            'iterations_run': state['iteration'], 'n_agent': len(agent_set), 'minutes': (time.time() - start) / 60,
            **metrics, **timer.flat()}
     write_json(os.path.join(agent_dir, 'metrics.json'), row)   # written last: marks the stage as complete
@@ -216,7 +238,7 @@ def main():
             if os.path.exists(os.path.join(agent_dir, 'metrics.json')):
                 print(f"[{fc_type}|{test}] Agent complete, skipping")
                 continue
-            print(f"\n=== {fc_type} | {test} | PPO agent ===")
+            print(f"\n=== {fc_type} | {test} | PPO agent | sparsity_lambda={sparsity_lambda(cfg):g} ===")
             try:
                 timer = StageTimer(agent_dir, device)
                 with timer.section('load_data'):

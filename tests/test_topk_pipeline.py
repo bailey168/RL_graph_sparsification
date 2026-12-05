@@ -35,6 +35,7 @@ def run_sweep(tmp_path, *extra):
            '--tests', 'GF', '--keep', '0.0', '0.1', '1.0', '--seeds', '0', '1', '--max-epochs', '3',
            '--fc', 'FC21', 'FC55', '--masks', 'personal', 'shared',   # explicit: topk.yaml narrows both
            '--set', f'paths.data_dir={tmp_path / "data"}', f'paths.output_dir={tmp_path / "out"}',
+           f'paths.export_dir={tmp_path / "export"}',   # never the repo's code_outputs/
            f'paths.region_dir={os.path.join(ROOT, "region_names")}', 'split.use_eid_file=false',
            'training.batch_size=64', *extra]
     return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
@@ -99,3 +100,9 @@ def test_sweep_end_to_end(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     for f in ('test_r2_by_keep.csv', 'test_r2_vs_keep.png', 'test_r2_delta_vs_full.csv', 'test_r2_delta_vs_full.png'):
         assert (out / 'summary' / f).exists(), f
+
+    # Aggregate-only export (common/export_results.py) into {export_dir}/{basename(output_dir)}
+    exported = tmp_path / 'export' / 'out'
+    files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
+    assert 'results.csv' in files and 'summary/test_r2_vs_keep.png' in files, files
+    assert all(f == 'results.csv' or f.startswith('summary/') for f in files), files

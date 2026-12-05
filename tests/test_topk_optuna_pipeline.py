@@ -22,6 +22,7 @@ def run_optuna(tmp_path, *extra, config='topk_optuna.yaml', keep=('0.0', '0.5', 
            '--fc', 'FC21', '--tests', 'GF', '--keep', *keep,
            '--n-trials', str(n_trials), '--max-epochs', '2',
            '--set', f'paths.data_dir={tmp_path / "data"}', f'paths.output_dir={tmp_path / "out"}',
+           f'paths.export_dir={tmp_path / "export"}',   # never the repo's code_outputs/
            f'paths.region_dir={os.path.join(ROOT, "region_names")}', 'split.use_eid_file=false',
            'training.batch_size=64', 'optuna.pruner.enabled=true', 'optuna.pruner.min_resource=1', *extra]
     return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)

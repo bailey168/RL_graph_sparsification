@@ -69,6 +69,46 @@ def test_env_rewards_telescope_and_termination():
         env.step(torch.zeros(6, dtype=torch.bool), torch.zeros(6, E, dtype=torch.bool))
 
 
+def run_fixed_episodes(env, subjects, stop_at, seed=0):
+    """Random removals, STOP at stop_at[i] (20 = never). Returns the summed rewards and the per-step rewards."""
+    n, E = len(subjects), env.data.num_edges
+    env.reset(subjects)
+    g = torch.Generator().manual_seed(seed)
+    steps = []
+    for k in range(env.n_steps):
+        remove = torch.zeros(n, E, dtype=torch.bool)
+        for i in range(n):
+            kept = env.mask[i].nonzero().view(-1)
+            remove[i, kept[torch.randperm(len(kept), generator=g)[:env.n_remove]]] = True
+        reward, _ = env.step(stop_at == k, remove)
+        steps.append(reward)
+    return torch.stack(steps).sum(0), torch.stack(steps)
+
+
+def test_sparsity_term_adds_lambda_times_removed_fraction():
+    subjects, data, _ = toy_problem(n=5)
+    stop_at = torch.tensor([0, 1, 6, 13, 20])
+    base_total, base_steps = run_fixed_episodes(PruningEnv(SumPredictor(), data), subjects, stop_at)
+    lam = 0.3
+    env = PruningEnv(SumPredictor(), data, sparsity_lambda=lam)
+    total, steps = run_fixed_episodes(env, subjects, stop_at)
+    removed_frac = 1 - env.keep_frac
+    # Undiscounted return = (e0 − e_stop) + λ·(1 − keep); same removals (same seed), so e_stop is unchanged
+    assert torch.allclose(total, env.err0 - env.err + lam * removed_frac, atol=1e-5)
+    assert torch.allclose(total - base_total, lam * removed_frac, atol=1e-5)
+    assert torch.allclose(removed_frac[stop_at == 20], torch.ones(1))
+    # Each removal step adds λ·m_t/E; STOP and finished rows get no bonus
+    sched = removal_schedule(data.num_edges)
+    for k in range(20):
+        bonus = steps[k] - base_steps[k]
+        pruning = stop_at > k
+        expected = lam * (sched[k] - sched[k + 1]) / data.num_edges
+        assert torch.allclose(bonus[pruning], torch.full_like(bonus[pruning], expected), atol=1e-5)
+        assert torch.equal(bonus[~pruning], torch.zeros_like(bonus[~pruning]))
+    # λ = 0 is the prediction-only reward of the first run
+    assert torch.allclose(base_total, env.err0 - env.err, atol=1e-5)
+
+
 def test_gae_hand_example():
     # One episode of 3 steps (ends at step 2), one that ends at step 0; gamma = 1, lambda = 0.5
     rewards = torch.tensor([[1.0, 2.0], [0.0, 0.0], [3.0, 0.0]])
@@ -108,6 +148,26 @@ def test_rollout_and_update_run():
     res = run_greedy(policy, env, subjects, batch_size=40)
     assert res['mask'].shape == (64, data.num_edges)
     assert (res['mask'].sum(1) == torch.tensor([removal_schedule(data.num_edges)[s] for s in res['stop_step']])).all()
+
+
+def test_sparsity_lambda_flips_stop_at_once_to_prune_all():
+    """Every edge is signal, so any removal raises the error: with λ = 0 STOP at once is optimal (the situation of the
+    first GF run). With a bonus far larger than any error change, pruning to 0 edges is optimal. A few PPO iterations
+    from P(STOP) = 0.5 must find each."""
+    subjects, data, _ = toy_problem(n=128, num_nodes=7, n_signal=21)
+    cfg = {**PPO_CFG, 'minibatch_size': 512, 'gamma': 0.9}
+    keep = {}
+    for lam in (0.0, 50.0):
+        torch.manual_seed(0)
+        policy = ActorCritic({**POLICY_CFG, 'init_stop_prob': 0.5}, data.num_nodes, 2, data.edge_list, n_steps=20)
+        env = PruningEnv(SumPredictor(), data, sparsity_lambda=lam)
+        opt = torch.optim.Adam(policy.parameters(), lr=cfg['lr'])
+        g = torch.Generator().manual_seed(0)
+        for _ in range(8):
+            roll = collect_rollout(policy, env, subjects, g, gamma=cfg['gamma'])
+            ppo_update(policy, opt, roll, subjects, cfg, generator=g)
+        keep[lam] = run_greedy(policy, env, subjects)['mask'].float().mean().item()
+    assert keep[0.0] > 0.8 and keep[50.0] < 0.2, keep
 
 
 @pytest.mark.slow

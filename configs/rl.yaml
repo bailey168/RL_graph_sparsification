@@ -3,15 +3,18 @@
 # seed, TPE) from topk_gat_optuna.yaml. rl.gnn_tuning sets how the frozen reward predictor (stage 1) and the final GNN
 # trained on agent-stopped graphs (stage 3) are trained: 'fixed' (default) = one GATv2 with the model / training
 # blocks below (same values as configs/topk_gat.yaml); 'optuna' = an Optuna study per stage (--set rl.gnn_tuning=optuna).
-#   python rl/predictor.py   -> {output_dir}/{FC}/{TEST}/predictor/
-#   python rl/train_agent.py -> .../agent/
-#   python rl/final_gnn.py   -> .../final/   (then rl/summarize.py -> {output_dir}/summary/)
+#   python rl/predictor.py   -> {output_dir}/{FC}/{TEST}/predictor/            (shared by every sparsity_lambda)
+#   python rl/train_agent.py -> {output_dir}/{FC}/{TEST}/lam{λ}/agent/
+#   python rl/final_gnn.py   -> {output_dir}/{FC}/{TEST}/lam{λ}/final/   (then rl/summarize.py -> {output_dir}/summary/,
+#                               and an aggregate-only copy in the repo's code_outputs/, see common/export_results.py)
+# λ sweep: run the predictor once, then train_agent.py + final_gnn.py once per --set rl.sparsity_lambda=<λ>.
 base: topk_gat_optuna.yaml
 
 paths:
-  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo
+  # v2 (2026-12-05): sparsity term + GATv2 lr 0.001. The first run (no sparsity term, lr 0.005) stays in .../rl_ppo.
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v2
   topk_results:           # comparison curve (read only); rl/summarize.py uses the entry matching rl.gnn_tuning
-    fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gat/results.csv
+    fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gat_lr1e-3/results.csv   # same lr as the RL GNNs
     optuna: /scratch/bng/cartbind/data/RL_outputs/topk_gat_optuna/results.csv
 
 # Fixed GATv2 (rl.gnn_tuning: fixed), used for both the reward predictor and the final GNN. Same values as
@@ -34,7 +37,7 @@ model:
 training:
   batch_size: 512
   max_epochs: 200
-  lr: 0.005
+  lr: 0.001               # was 0.005; lowered with configs/topk_gat.yaml (2026-12-05) so the two still match
   weight_decay: 0.01
   warmup_epochs: 10
   early_stop_patience: 15
@@ -45,12 +48,16 @@ training:
 
 sweep:
   fc: [FC55]              # default scope for every rl/ CLI (--fc / --tests override)
-  tests: [GF, DSST]
+  tests: [GF]             # GF only for now (DSST is driven by demographics)
 
 rl:
   seed: 0                 # split (same seed-0 split as top-K Optuna), A/B halves, Optuna, PPO
   agent_frac: 0.5         # fraction of train subjects in half B (agent); half A trains the reward predictor
   n_steps: 20             # each removal step removes 1/n_steps of the ORIGINAL edges (5%)
+  sparsity_lambda: 0.0    # linear sparsity term: each removal step earns + λ·(edges removed)/E on top of the error
+                          # decrease, so an episode earns λ·(1 − keep). λ ≈ the scaled MSE (≈ R²) the agent may give
+                          # up to remove every edge. 0 = prediction-only reward (the first run). Planned sweep:
+                          # --set rl.sparsity_lambda=0.005 | 0.01 | 0.02 | 0.04; agent/final outputs go to lam{λ}/.
   gnn_tuning: fixed       # fixed | optuna: GATv2 for the reward predictor and the final GNN. fixed = one run with the
                           # model / training blocks below (no Optuna); optuna = one study per stage (optuna: block)
 
@@ -65,7 +72,9 @@ rl:
 
   ppo:
     iterations: 1000          # max PPO iterations (rollout + update)
-    subjects_per_iter: 1024   # half-B subjects per rollout (each runs one episode)
+    subjects_per_iter: 4096   # half-B subjects per rollout (each runs one episode); was 1024, raised 2026-12-05 for
+                              # less noisy advantages (per-subject Δerror is mostly residual noise at R² ≈ 0.08).
+                              # Each iteration is ~2-4x slower but moves the policy further; patience was lowered with it
     epochs: 4
     minibatch_size: 1024      # transitions per gradient step
     lr: 3.0e-4
@@ -77,9 +86,12 @@ rl:
                               # e0 - e_stop no longer depends on the removal order, so the order gets no gradient and
                               # the agent stalls (shown on a planted toy problem, tests/test_rl_env.py). With gamma < 1
                               # the return is a weighted average of the errors along the pruning path (most weight on
-                              # the stopped graph); the reward is still prediction performance only.
+                              # the stopped graph), plus the discounted sparsity bonus when λ > 0.
     gae_lambda: 0.95
     target_kl: 0.03           # stop the epoch loop early when approx KL exceeds this
-    eval_every: 10            # greedy val evaluation every N iterations (checkpoint = best val MSE)
-    patience: 20              # stop after this many evaluations without val improvement
+    eval_every: 10            # greedy val evaluation every N iterations (checkpoint = best val objective
+                              # = MSE − λ·(1 − keep), the greedy val return; plain val MSE when λ = 0)
+    patience: 10              # stop after this many evaluations without val-objective improvement, i.e. after
+                              # patience × eval_every × subjects_per_iter = 10 × 10 × 4096 ≈ 410k episodes (was 20 with
+                              # 1024 subjects ≈ 205k; set 2026-12-05 together with the 4096 batch)
     eval_batch_size: 2048     # subjects per greedy-evaluation batch

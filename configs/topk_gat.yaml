@@ -6,7 +6,11 @@
 base: topk.yaml
 
 paths:
-  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gat   # separate from the GCN results
+  # lr 0.001 run (2026-12-05). The lr 0.005 results stay in .../topk_gat (3 of 5 GF seeds collapsed at keep 1.0).
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gat_lr1e-3
+
+sweep:
+  tests: [GF]             # GF only for now (DSST is driven by demographics); --tests overrides
 
 model:
   type: gatv2
@@ -25,7 +29,7 @@ model:
 training:
   batch_size: 512
   max_epochs: 200
-  lr: 0.005
+  lr: 0.001               # was 0.005 (unstable: GF seeds collapsed to demographics-only R² at keep 1.0)
   weight_decay: 0.01
   warmup_epochs: 10
   early_stop_patience: 15

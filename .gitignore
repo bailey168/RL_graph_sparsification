@@ -4,3 +4,13 @@ __pycache__/
 .pytest_cache/
 venv
 logs/
+
+# Participant data and subject-fitted artifacts: never commit (see CLAUDE.md)
+*.npy
+*.npz
+*eids*
+splits/
+test_predictions*.csv
+*.pkl
+*.pt
+*.db

@@ -8,7 +8,8 @@ rl.gnn_tuning: 'fixed' (default) trains one GATv2 with the model / training bloc
 study with the inherited Optuna setup (topk_gat_optuna.yaml: search space, trials, seed, sampler).
 
 Output in {output_dir}/{FC}/{TEST}/predictor/: config.yaml, model.pt, losses.csv, test_predictions.csv,
-best_trial.json, r2_by_level.csv/.png (test R² per keep level on random masks), timing.json (minutes per component,
+best_trial.json, r2_by_level.csv/.png (test R² per keep level on random masks and on personal top-|FC| masks, the
+top-K rule: a reference curve under the same frozen predictor the agent optimises), timing.json (minutes per component,
 accumulated across resumes), metrics.json (written last; includes time_*_min).
 Optuna mode also writes study.db, trials.csv, best_params.json and plots/.
 
@@ -32,7 +33,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from rl.masking import level_masks, removal_schedule, stratified_masks
+from rl.masking import level_masks, removal_schedule, stratified_masks, topk_masks
 from rl.setup import base_parser, get_device, load_cli_config, load_rl_data, stage_dir
 from rl.study import (gnn_tuning_mode, load_trained_gnn, original_scale_metrics, predict_masked,
                       train_stage_gnn)
@@ -49,25 +50,41 @@ def clear_stage(out_dir, files):
             os.remove(path)
 
 
+def raw_fc_magnitude(subjects, edge_pre):
+    """|raw FC| (n, E) from the z-scored edge values (inverse of the train-fitted edge scaler): the top-K ranking."""
+    scale = torch.as_tensor(edge_pre.scale_, dtype=subjects.edge_vals.dtype, device=subjects.edge_vals.device)
+    mean = torch.as_tensor(edge_pre.mean_, dtype=subjects.edge_vals.dtype, device=subjects.edge_vals.device)
+    return (subjects.edge_vals * scale + mean).abs()
+
+
 def r2_by_level(model, subjects, data, n_steps, y_pre, seed):
-    """Test metrics per schedule level on random masks (a sanity check that the predictor works at every sparsity)."""
+    """Test metrics per schedule level, on random masks ('random': a sanity check that the predictor works at every
+    sparsity) and on personal top-|FC| masks ('topk': the top-K rule, a reference for the agent)."""
     generator = torch.Generator().manual_seed(seed + 3)
     schedule = removal_schedule(data.num_edges, n_steps)
+    scores = raw_fc_magnitude(subjects, data.preprocessors['edge'])
     rows = []
-    for level, k in enumerate(schedule):
-        mask = level_masks(len(subjects), data.num_edges, level, n_steps, generator)
-        pred = predict_masked(model, subjects, mask, data)
-        rows.append({'level': level, 'keep_frac': k / data.num_edges, 'k_edges': k,
-                     'mse_scaled': float(((pred - subjects.y) ** 2).mean()),
-                     **original_scale_metrics(subjects.y, pred, y_pre)})
+    for mask_type in ('random', 'topk'):
+        for level, k in enumerate(schedule):
+            if mask_type == 'random':
+                mask = level_masks(len(subjects), data.num_edges, level, n_steps, generator)
+            else:
+                mask = topk_masks(scores, k)
+            pred = predict_masked(model, subjects, mask, data)
+            rows.append({'mask': mask_type, 'level': level, 'keep_frac': k / data.num_edges, 'k_edges': k,
+                         'mse_scaled': float(((pred - subjects.y) ** 2).mean()),
+                         **original_scale_metrics(subjects.y, pred, y_pre)})
     return pd.DataFrame(rows)
 
 
 def plot_by_level(df, path, title):
     fig, ax = plt.subplots(figsize=(6, 4))
-    ax.plot(df['keep_frac'] * 100, df['r2'], marker='o')
+    for mask_type, label in (('random', 'random edges'), ('topk', 'top-|FC| edges (top-K rule)')):
+        sub = df[df['mask'] == mask_type]
+        ax.plot(sub['keep_frac'] * 100, sub['r2'], marker='o', label=label)
+    ax.legend()
     ax.set_xlabel('Edges kept (%)')
-    ax.set_ylabel('Test R² (random masks)')
+    ax.set_ylabel('Test R², frozen predictor')
     ax.set_title(title)
     ax.grid(alpha=0.3)
     fig.tight_layout()
@@ -94,13 +111,14 @@ def run_predictor(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
     timer.finish()
 
     saved = res['saved']
+    random = by_level[by_level['mask'] == 'random']
     row = {'fc': fc_type, 'test': test, 'stage': 'predictor', 'n_train': len(sets['train']),
            'n_val': len(sets['val']), 'n_test': len(sets['test']), 'best_trial': res['best_trial'],
            'best_val_loss': res['best_val_loss'], 'best_epoch': saved['best_epoch'], 'epochs_run': saved['epochs_run'],
            'n_trials_complete': res['states']['complete'], 'n_pruned': res['states']['pruned'],
            'n_failed': res['states']['failed'], 'study_minutes': res['study_minutes'],
            **{k: saved[k] for k in saved if k.split('_')[0] in ('train', 'val', 'test')},
-           'test_r2_full_graph': float(by_level['r2'].iloc[0]), 'test_r2_empty_graph': float(by_level['r2'].iloc[-1]),
+           'test_r2_full_graph': float(random['r2'].iloc[0]), 'test_r2_empty_graph': float(random['r2'].iloc[-1]),
            **res['best_values'], **timer.flat()}
     write_json(os.path.join(out_dir, 'metrics.json'), row)   # written last: marks the stage as complete
     return row

@@ -5,7 +5,7 @@ A fresh GATv2 is then trained on the train subjects' stopped graphs, early-stopp
 test. Each subject has its own sparsity. rl.gnn_tuning: 'fixed' (default) uses the model / training blocks of
 configs/rl.yaml; 'optuna' tunes it with the same Optuna setup as the top-K sweep (search space, trials, seed, TPE).
 
-Output in {output_dir}/{FC}/{TEST}/final/:
+Output in {output_dir}/{FC}/{TEST}/lam{λ}/final/ (λ = rl.sparsity_lambda; the agent from .../lam{λ}/agent/):
   stopped_masks_{split}.npy (n, E) bool   removal_step_{split}.npy (n, E) int8 (-1 = kept)   stop_step_{split}.npy
   eids_{split}.npy   model.pt, config.yaml, losses.csv, test_predictions.csv, best_trial.json
   (+ study.db, trials.csv, best_params.json, plots/ with Optuna)   timing.json (minutes per component)
@@ -13,7 +13,7 @@ Output in {output_dir}/{FC}/{TEST}/final/:
   whole run's compute time summed from the three stages' timing.json). Also appends a row to {output_dir}/results.csv, then runs rl/summarize.py.
 
 Example:
-    python rl/final_gnn.py --tests GF --max-subjects 2000 --max-epochs 5
+    python rl/final_gnn.py --tests GF --max-subjects 2000 --max-epochs 5 --set rl.sparsity_lambda=0.02
 """
 import os
 import sys
@@ -32,7 +32,7 @@ from rl.env import PruningEnv
 from rl.ppo import greedy_metrics, run_greedy
 from rl.predictor import STUDY_FILES, clear_stage
 from rl.setup import (SPLITS, base_parser, get_device, load_cli_config, load_rl_data, pipeline_stage_dirs,
-                      stage_dir)
+                      sparsity_lambda, stage_dir)
 from rl.study import gnn_tuning_mode, train_stage_gnn
 from rl.summarize import auto_summarize
 from rl.train_agent import load_agent, load_frozen_predictor
@@ -42,7 +42,8 @@ from topk.run_sweep import append_row, free_memory, write_json
 
 def prune_all(cfg, data, predictor, policy, out_dir):
     """Greedy agent masks for train/val/test, saved as .npy. Returns ({split: mask tensor}, frozen-predictor metrics)."""
-    env = PruningEnv(predictor, data, cfg['rl']['n_steps'])
+    lam = sparsity_lambda(cfg)
+    env = PruningEnv(predictor, data, cfg['rl']['n_steps'], sparsity_lambda=lam)
     masks, metrics = {}, {}
     for name in SPLITS:
         subjects = data.sets[name]
@@ -52,7 +53,8 @@ def prune_all(cfg, data, predictor, policy, out_dir):
         np.save(os.path.join(out_dir, f'stop_step_{name}.npy'), res['stop_step'].numpy().astype(np.int8))
         np.save(os.path.join(out_dir, f'eids_{name}.npy'), subjects.eid.cpu().numpy())
         masks[name] = res['mask']
-        metrics.update(greedy_metrics(res, subjects, data.preprocessors['y'], data.num_edges, f'predictor_{name}_'))
+        metrics.update(greedy_metrics(res, subjects, data.preprocessors['y'], data.num_edges, f'predictor_{name}_',
+                                      lam))
     return masks, metrics
 
 
@@ -75,7 +77,7 @@ def run_final(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
     timer.finish()
     saved = res['saved']
     keep = {name: masks[name].sum(1).float() / data.num_edges for name in SPLITS}
-    row = {'fc': fc_type, 'test': test, 'stage': 'final',
+    row = {'fc': fc_type, 'test': test, 'stage': 'final', 'sparsity_lambda': sparsity_lambda(cfg),
            'n_train': len(sets['train']), 'n_val': len(sets['val']), 'n_test': len(sets['test']),
            **{f'{name}_keep_frac_mean': keep[name].mean().item() for name in SPLITS},
            **{f'{name}_keep_frac_sd': keep[name].std().item() for name in SPLITS},
@@ -119,7 +121,8 @@ def main():
             if os.path.exists(os.path.join(out_dir, 'metrics.json')):
                 print(f"[{fc_type}|{test}] Final GNN complete, skipping")
                 continue
-            print(f"\n=== {fc_type} | {test} | final GNN on agent-stopped graphs ===")
+            print(f"\n=== {fc_type} | {test} | final GNN on agent-stopped graphs | "
+                  f"sparsity_lambda={sparsity_lambda(cfg):g} ===")
             try:
                 timer = StageTimer(out_dir, device)
                 with timer.section('load_data'):

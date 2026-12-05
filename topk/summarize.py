@@ -25,6 +25,7 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.config import load_config
+from common.export_results import auto_export
 from topk.sparsify import is_redundant
 
 
@@ -224,8 +225,10 @@ def summarize(results_path, out_dir, metric='test_r2'):
                 os.path.join(out_dir, f'{metric}_delta_vs_full.png'), zero_line=True)
 
 
-def auto_summarize(output_dir):
-    """Called at the end of run_sweep.py / run_optuna.py. Never raises: training results matter more than plots."""
+def auto_summarize(cfg):
+    """Called at the end of run_sweep.py / run_optuna.py, then the aggregate-only export into the repo
+    (common/export_results.py). Never raises: training results matter more than plots."""
+    output_dir = cfg['paths']['output_dir']
     results_path = os.path.join(output_dir, 'results.csv')
     if not os.path.exists(results_path):
         print(f"No {results_path}; skipping summary")
@@ -236,15 +239,20 @@ def auto_summarize(output_dir):
     except Exception:   # noqa: BLE001
         traceback.print_exc()
         print("Summary failed; rerun topk/summarize.py by hand")
+        return
+    auto_export(cfg)
 
 
 def main():
     args = parse_args()
-    if args.results is None or args.out_dir is None:
-        output_dir = load_config(args.config, args.set)['paths']['output_dir']
-        args.results = args.results or os.path.join(output_dir, 'results.csv')
-        args.out_dir = args.out_dir or os.path.join(output_dir, 'summary')
+    cfg = load_config(args.config, args.set)
+    output_dir = cfg['paths']['output_dir']
+    default_paths = args.results is None and args.out_dir is None
+    args.results = args.results or os.path.join(output_dir, 'results.csv')
+    args.out_dir = args.out_dir or os.path.join(output_dir, 'summary')
     summarize(args.results, args.out_dir, args.metric)
+    if default_paths:   # export only the config's own output folder
+        auto_export(cfg)
 
 
 if __name__ == '__main__':

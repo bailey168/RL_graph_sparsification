@@ -6,6 +6,7 @@ Preprocessors (demographics, target, edge z-scores) are fit on the whole train s
 Every stage recomputes this deterministically from the config, so stages can run as separate jobs.
 """
 import argparse
+import glob
 import os
 from dataclasses import dataclass
 
@@ -62,14 +63,42 @@ def load_cli_config(args):
     return cfg, fc_types, tests
 
 
-def stage_dir(cfg, fc_type, test, stage=None):
+LAMBDA_STAGES = ('agent', 'final')   # depend on rl.sparsity_lambda; the predictor (and splits/) are shared
+
+
+def sparsity_lambda(cfg):
+    return float(cfg['rl'].get('sparsity_lambda', 0.0))
+
+
+def lambda_tag(value):
+    """Directory name for one sparsity_lambda: lam0, lam0.005, lam0.02, ..."""
+    return f'lam{float(value):g}'
+
+
+def stage_dir(cfg, fc_type, test, stage=None, lam=None):
+    """{output_dir}/{FC}/{TEST}[/predictor | /lam{λ}/agent | /lam{λ}/final]; λ defaults to rl.sparsity_lambda."""
     path = os.path.join(cfg['paths']['output_dir'], fc_type, test)
-    return path if stage is None else os.path.join(path, stage)
+    if stage is None:
+        return path
+    if stage in LAMBDA_STAGES:
+        path = os.path.join(path, lambda_tag(sparsity_lambda(cfg) if lam is None else lam))
+    return os.path.join(path, stage)
 
 
-def pipeline_stage_dirs(cfg, fc_type, test):
+def pipeline_stage_dirs(cfg, fc_type, test, lam=None):
     """{stage: dir} for the three trained stages, in pipeline order (used for timing)."""
-    return {stage: stage_dir(cfg, fc_type, test, stage) for stage in ('predictor', 'agent', 'final')}
+    return {stage: stage_dir(cfg, fc_type, test, stage, lam) for stage in STAGES}
+
+
+def lambda_runs(cfg, fc_type, test):
+    """Sorted sparsity_lambda values with a lam{λ}/ dir under {output_dir}/{FC}/{TEST}/."""
+    lams = []
+    for path in glob.glob(os.path.join(stage_dir(cfg, fc_type, test), 'lam*')):
+        try:
+            lams.append(float(os.path.basename(path)[len('lam'):]))
+        except ValueError:
+            continue
+    return sorted(lams)
 
 
 def split_halves(n_train, agent_frac, seed):

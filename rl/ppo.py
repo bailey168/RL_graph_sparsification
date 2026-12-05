@@ -56,6 +56,8 @@ def collect_rollout(policy, env, subjects, generator, gamma=1.0, lam=0.95):
     D = torch.zeros(K, B, dtype=torch.bool, device=device)
     steps = []
     policy.eval()
+    with torch.no_grad():   # STOP probability on the full graphs: shows a collapse to "always STOP at once"
+        p_stop_t0 = torch.sigmoid(policy.policy_logits(subjects.edge_vals, env.mask, 0, subjects.demo)[1])
     for k in range(K):
         rows = (~env.done).nonzero(as_tuple=True)[0]
         if rows.numel() == 0:
@@ -78,9 +80,12 @@ def collect_rollout(policy, env, subjects, generator, gamma=1.0, lam=0.95):
     cat = lambda i: torch.cat([s[i] for s in steps])
     t = cat(2)
     rows_all = cat(0)
-    episode_return = env.err0 - env.err
-    stats = {'transitions': len(t), 'return_mean': episode_return.mean().item(),
+    error_return = env.err0 - env.err
+    sparsity_return = env.sparsity_lambda * (1 - env.keep_frac)
+    stats = {'transitions': len(t), 'return_mean': (error_return + sparsity_return).mean().item(),
+             'error_return_mean': error_return.mean().item(), 'sparsity_return_mean': sparsity_return.mean().item(),
              'stop_step_mean': env.stop_step.float().mean().item(), 'keep_frac_mean': env.keep_frac.mean().item(),
+             'stop_frac_t0': (env.stop_step == 0).float().mean().item(), 'p_stop_t0': p_stop_t0.mean().item(),
              'mse_full': env.err0.mean().item(), 'mse_stop': env.err.mean().item()}
     return Rollout(subj=rows_all, mask=cat(1), t=t, stop=cat(3), order=cat(4), logp=cat(5), value=cat(6),
                    adv=adv[t, rows_all], ret=ret[t, rows_all], stats=stats)
@@ -158,11 +163,17 @@ def run_greedy(policy, env, subjects, batch_size=2048):
     return {k: torch.cat(v) for k, v in out.items()}
 
 
-def greedy_metrics(result, subjects, y_pre, num_edges, prefix):
-    """Frozen-predictor metrics on the agent-stopped graphs (and on the full graphs for reference)."""
+def greedy_metrics(result, subjects, y_pre, num_edges, prefix, sparsity_lambda=0.0):
+    """Frozen-predictor metrics on the agent-stopped graphs (and on the full graphs for reference).
+
+    {prefix}objective = MSE − sparsity_lambda·(1 − keep), averaged over subjects (lower is better): minus the greedy
+    episode return, up to the constant full-graph MSE. With sparsity_lambda = 0 it equals {prefix}mse.
+    """
     keep = result['mask'].sum(1).float() / num_edges
     y = subjects.y.cpu()
-    return {f'{prefix}mse': result['err'].mean().item(), f'{prefix}mse_full': result['err0'].mean().item(),
+    mse = result['err'].mean().item()
+    return {f'{prefix}mse': mse, f'{prefix}mse_full': result['err0'].mean().item(),
+            f'{prefix}objective': mse - sparsity_lambda * (1 - keep).mean().item(),
             **original_scale_metrics(y, result['pred'], y_pre, prefix),
             f'{prefix}r2_full': original_scale_metrics(y, result['pred0'], y_pre)['r2'],
             f'{prefix}keep_frac_mean': keep.mean().item(), f'{prefix}keep_frac_sd': keep.std().item() if len(keep) > 1 else 0.0,

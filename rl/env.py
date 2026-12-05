@@ -1,8 +1,13 @@
 """Vectorised pruning episodes on the GPU, rewarded by a frozen predictor.
 
 One row per subject. A row starts from its full graph; each step it either STOPs (episode ends, reward 0) or removes
-the next 5% of the original edges (reward e_t - e_{t+1}, the decrease in the frozen predictor's squared error on the
-scaled target). A row that reaches 0 edges is done. The return of an episode is e_0 - e_stop.
+the next 5% of the original edges, with reward
+
+    r_t = (e_t - e_{t+1}) + sparsity_lambda * m_t / E
+
+e = the frozen predictor's squared error on the scaled target, m_t = edges removed at this step, E = original edges.
+A row that reaches 0 edges is done. The undiscounted return of an episode is (e_0 - e_stop) + sparsity_lambda * (1 - keep):
+sparsity_lambda is the error the agent may give up to remove every edge (0 = prediction-only reward).
 
 Rows leave only by stopping or reaching the end, so every active row has taken the same number of steps t, and they
 all remove the same number of edges next (schedule[t] - schedule[t+1]).
@@ -14,10 +19,11 @@ from rl.study import predict_masked
 
 
 class PruningEnv:
-    def __init__(self, predictor, data, n_steps=20, predict_batch_size=4096):
+    def __init__(self, predictor, data, n_steps=20, predict_batch_size=4096, sparsity_lambda=0.0):
         self.predictor = predictor
         self.data = data
         self.n_steps = n_steps
+        self.sparsity_lambda = float(sparsity_lambda)
         self.schedule = removal_schedule(data.num_edges, n_steps)
         self.predict_batch_size = predict_batch_size
 
@@ -63,7 +69,7 @@ class PruningEnv:
             self.removal_step[drop] = self.t
             pred = self._predict(self.subjects.subset(rows), self.mask[rows])
             err = (pred - self.subjects.y[rows]) ** 2
-            reward[rows] = self.err[rows] - err
+            reward[rows] = self.err[rows] - err + self.sparsity_bonus
             self.err[rows], self.pred[rows] = err, pred
 
         self.stop_step[stopping] = self.t
@@ -72,6 +78,11 @@ class PruningEnv:
         if self.t == self.n_steps:   # 0 edges left
             self.done |= prune
         return reward, self.done.clone()
+
+    @property
+    def sparsity_bonus(self):
+        """Sparsity reward of the next removal step: sparsity_lambda * (edges it removes) / E."""
+        return self.sparsity_lambda * self.n_remove / self.data.num_edges
 
     @property
     def keep_frac(self):
