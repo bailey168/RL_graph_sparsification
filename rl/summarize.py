@@ -1,21 +1,30 @@
 """Stage 4: summarize the RL runs and compare them with the existing top-K GATv2 results.
 
-Every finished final GNN is one run: {FC}/{TEST}/lam{λ}/final/ (λ = rl.sparsity_lambda). Writes to {output_dir}/summary/:
-  rl_results.csv                       one row per FC × test × λ (final-GNN and frozen-predictor metrics, sparsity)
+Every agent run is a directory {FC}/{TEST}/{run}/, run = lam{λ} (λ = rl.sparsity_lambda) or lam{λ}_{variant} (rl.variant,
+e.g. lam0.04_bs1024 for the PPO batch-size ablation); {run}/agent/ and, once trained, {run}/final/. Writes to
+{output_dir}/summary/ ({run} below is the same tag):
+  rl_results.csv                       one row per FC × test × run with a final GNN (final-GNN and frozen-predictor
+                                       metrics, sparsity)
+  agent_runs_{FC}_{TEST}.csv / .png    one row per agent run (final GNN or not): PPO batch and patience, iterations,
+                                       episodes, agent minutes by component, greedy val/test objective, keep and
+                                       frozen-predictor R²; the plot shows them against the PPO batch size
+  agent_curves_{FC}_{TEST}.csv / .png  PPO training curves of every agent run (rollout stats per iteration, greedy
+                                       evaluations every eval_every iterations), against episodes seen
   rl_vs_topk_{FC}_{TEST}.png           top-K test R² vs keep % (read from paths.topk_results, not retrained; the entry
                                        matching rl.gnn_tuning, mean ± SD over seeds), the RL final GNN of every λ at its
                                        mean keep % (± SD across subjects), and the frozen predictor on the agent's graphs
                                        and on top-|FC| graphs (predictor/r2_by_level.csv)
-  keep_hist_{FC}_{TEST}_lam{λ}.png     distribution of the agent's chosen keep % on test subjects
-  r2_by_keep_{FC}_{TEST}_lam{λ}.csv    final-GNN test metrics grouped by the subject's chosen keep level
-  edge_retention_{FC}_{TEST}_lam{λ}.png  fraction of test subjects keeping each edge, nodes ordered by network
-  network_retention_{FC}_{TEST}_lam{λ}.csv  mean retention within/between networks
-  edge_ranking_{FC}_{TEST}_lam{λ}.csv  edges by retention, with node/network names and mean removal step
-  loss_curves_{FC}_{TEST}.png / .csv   train/val loss per epoch of the reward predictor and of each λ's final GNN
+  keep_hist_{FC}_{TEST}_{run}.png      distribution of the agent's chosen keep % on test subjects
+  r2_by_keep_{FC}_{TEST}_{run}.csv     final-GNN test metrics grouped by the subject's chosen keep level
+  edge_retention_{FC}_{TEST}_{run}.png fraction of test subjects keeping each edge, nodes ordered by network
+  network_retention_{FC}_{TEST}_{run}.csv  mean retention within/between networks
+  edge_ranking_{FC}_{TEST}_{run}.csv   edges by retention, with node/network names and mean removal step
+  loss_curves_{FC}_{TEST}.png / .csv   train/val loss per epoch of the reward predictor and of each run's final GNN
                                        (written whenever predictor/losses.csv exists, even before any final run)
-  timing.csv                           minutes per FC × test × λ × stage × component (from each stage's timing.json),
+  timing.csv                           minutes per FC × test × run × stage × component (from each stage's timing.json),
                                        a 'total' row per stage and a pipeline/total row (the whole run's compute time;
-                                       the shared predictor is counted in every λ's pipeline total)
+                                       the shared predictor is counted in every run's pipeline total)
+rl/diagnose_removal.py adds removal_quality_* / removal_objective_* files to the same folder.
 Then copies the aggregate files (no per-subject rows) into the repo, see common/export_results.py.
 
 Example:
@@ -32,15 +41,16 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import yaml
 from sklearn.metrics import mean_squared_error, r2_score
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.config import load_config
 from common.data import parse_region_map
-from common.export_results import auto_export
+from common.export_results import ParticipantDataError, auto_export, check_table
 from rl.masking import removal_schedule
-from rl.setup import lambda_runs, lambda_tag, pipeline_stage_dirs, sparsity_lambda, stage_dir
+from rl.setup import agent_runs, pipeline_stage_dirs, run_tag, run_variant, sparsity_lambda, stage_dir
 from rl.study import gnn_tuning_mode
 from rl.timing import timing_rows
 
@@ -71,8 +81,18 @@ def topk_results_path(cfg):
     return value
 
 
+def clean_variant(variant):
+    """None for the main run (also NaN/'' as read back from a CSV)."""
+    return variant if isinstance(variant, str) and variant else None
+
+
+def run_label(lam, variant=None):
+    variant = clean_variant(variant)
+    return f'λ={lam:g}' + (f' {variant}' if variant else '')
+
+
 def plot_vs_topk(cfg, fc_type, test, runs, out_path):
-    """runs: one metrics row per λ (rl_results rows of this FC × test)."""
+    """runs: one metrics row per run with a final GNN (rl_results rows of this FC × test)."""
     fig, ax = plt.subplots(figsize=(8, 5))
     topk_path = topk_results_path(cfg)
     if topk_path and os.path.exists(topk_path):
@@ -97,8 +117,10 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
                 label='RL agent + final GATv2')
     ax.errorbar(x, runs['predictor_test_r2'], xerr=xerr, fmt='o--', mfc='none', color='crimson', capsize=4,
                 alpha=0.7, label='RL agent + frozen reward predictor')
-    for xi, yi, lam in zip(x, runs['test_r2'], runs['sparsity_lambda']):
-        ax.annotate(f'λ={lam:g}', (xi, yi), textcoords='offset points', xytext=(4, 6), fontsize=7, color='crimson')
+    variants = runs['variant'] if 'variant' in runs else [None] * len(runs)
+    for xi, yi, lam, variant in zip(x, runs['test_r2'], runs['sparsity_lambda'], variants):
+        ax.annotate(run_label(lam, variant), (xi, yi), textcoords='offset points', xytext=(4, 6), fontsize=7,
+                    color='crimson')
     ax.set_xlabel('Edges kept (%)  [RL: mean ± SD across test subjects]')
     ax.set_ylabel('Test R²')
     ax.set_title(f'{fc_type} | {test}')
@@ -192,29 +214,31 @@ def retention_outputs(cfg, fc_type, test, final_dir, out_dir, tag, title):
 
 
 def rl_loss_curves(cfg, fc_type, test, out_dir):
-    """loss_curves_{FC}_{TEST}.png/.csv: train/val loss per epoch (1-based) of the reward predictor and of every λ's
-    final GNN. Returns the long table (stage, sparsity_lambda, epoch, train_loss, val_loss, lr), or None."""
-    sources = [('predictor', np.nan, stage_dir(cfg, fc_type, test, 'predictor'))]
-    sources += [('final', lam, stage_dir(cfg, fc_type, test, 'final', lam)) for lam in lambda_runs(cfg, fc_type, test)]
+    """loss_curves_{FC}_{TEST}.png/.csv: train/val loss per epoch (1-based) of the reward predictor and of every run's
+    final GNN. Returns the long table (stage, sparsity_lambda, variant, epoch, train_loss, val_loss, lr), or None."""
+    sources = [('predictor', np.nan, '', stage_dir(cfg, fc_type, test, 'predictor'))]
+    sources += [('final', lam, variant or '', stage_dir(cfg, fc_type, test, 'final', lam, variant))
+                for lam, variant in agent_runs(cfg, fc_type, test)]
     frames = []
-    for stage, lam, d in sources:
+    for stage, lam, variant, d in sources:
         path = os.path.join(d, 'losses.csv')
         if os.path.exists(path):
             df = pd.read_csv(path)
             df['epoch'] = df['epoch'] + 1   # losses.csv is indexed from 0; best_epoch counts from 1
-            frames.append(df.assign(stage=stage, sparsity_lambda=lam))
+            frames.append(df.assign(stage=stage, sparsity_lambda=lam, variant=variant))
     if not frames:
         return None
     losses = pd.concat(frames, ignore_index=True)
-    losses = losses[['stage', 'sparsity_lambda'] + [c for c in losses.columns if c not in ('stage', 'sparsity_lambda')]]
+    keys = ['stage', 'sparsity_lambda', 'variant']
+    losses = losses[keys + [c for c in losses.columns if c not in keys]]
     losses.to_csv(os.path.join(out_dir, f'loss_curves_{fc_type}_{test}.csv'), index=False)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharey=True)
     for ax, stage, title in ((axes[0], 'predictor', 'Reward predictor (random masks)'),
                              (axes[1], 'final', 'Final GATv2 (agent-stopped graphs)')):
         sub = losses[losses['stage'] == stage]
-        for i, (lam, run) in enumerate(sub.groupby('sparsity_lambda', dropna=False)):
-            label = 'predictor' if stage == 'predictor' else f'λ={lam:g}'
+        for i, ((lam, variant), run) in enumerate(sub.groupby(['sparsity_lambda', 'variant'], dropna=False)):
+            label = 'predictor' if stage == 'predictor' else run_label(lam, variant)
             ax.plot(run['epoch'], run['val_loss'], color=f'C{i}', label=f'{label} val')
             ax.plot(run['epoch'], run['train_loss'], '--', color=f'C{i}', alpha=0.5, label=f'{label} train')
         ax.set_title(title)
@@ -230,6 +254,151 @@ def rl_loss_curves(cfg, fc_type, test, out_dir):
     return losses
 
 
+def export_safe(df, name):
+    """Drop columns the repo exporter would reject (ID-like names such as 'subjects_per_iter', 7-digit integer
+    values), so a training log never aborts the aggregate export."""
+    keep = []
+    for col in df.columns:
+        try:
+            check_table(df[[col]], name)
+            keep.append(col)
+        except ParticipantDataError as e:
+            print(f"  {name}: dropping column {col!r} ({e})")
+    return df[keep]
+
+
+def agent_config(agent_dir, cfg):
+    """rl.ppo of the run (agent/config.yaml snapshot), falling back to the current config."""
+    path = os.path.join(agent_dir, 'config.yaml')
+    if os.path.exists(path):
+        with open(path) as f:
+            snap = yaml.safe_load(f) or {}
+        ppo = (snap.get('rl') or {}).get('ppo')
+        if ppo:
+            return ppo
+    return cfg['rl']['ppo']
+
+
+AGENT_TABLE_METRICS = ['val_objective', 'val_mse', 'val_mse_full', 'val_r2', 'val_r2_full', 'val_keep_frac_mean',
+                       'val_keep_frac_sd', 'test_objective', 'test_mse', 'test_r2', 'test_r2_full',
+                       'test_keep_frac_mean', 'test_keep_frac_sd']
+AGENT_TIME_COMPONENTS = ('ppo_rollout', 'ppo_update', 'ppo_eval', 'total')
+
+
+def agent_table(cfg, fc_type, test, out_dir):
+    """agent_runs_{FC}_{TEST}.csv/.png: one row per finished agent run (agent/metrics.json), for the PPO batch-size
+    ablation. Greedy metrics are on the frozen reward predictor; objective = MSE − λ·(1 − keep) (lower is better;
+    val_objective − val_mse_full < 0 means the agent beats keeping every edge). Episodes are in thousands."""
+    rows = []
+    for lam, variant in agent_runs(cfg, fc_type, test):
+        agent_dir = stage_dir(cfg, fc_type, test, 'agent', lam, variant)
+        path = os.path.join(agent_dir, 'metrics.json')
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            m = json.load(f)
+        ppo = agent_config(agent_dir, cfg)
+        batch = m.get('ppo_batch', ppo['subjects_per_iter'])
+        iterations = m['iterations_run']
+        minutes = {c: m.get(f'time_{c}_min', np.nan) for c in AGENT_TIME_COMPONENTS}
+        episodes_k = iterations * batch / 1000
+        rows.append({'fc': fc_type, 'test': test, 'run': run_tag(lam, variant), 'sparsity_lambda': lam,
+                     'variant': variant or '', 'ppo_batch': batch, 'ppo_patience': m.get('ppo_patience', ppo['patience']),
+                     'eval_every': ppo['eval_every'], 'iterations_run': iterations,
+                     'best_iteration': m['best_iteration'], 'episodes_k': episodes_k,
+                     'best_episodes_k': m['best_iteration'] * batch / 1000,
+                     **{f'agent_minutes_{c}': v for c, v in minutes.items()},
+                     'minutes_per_100k_episodes': minutes['total'] / episodes_k * 100 if episodes_k else np.nan,
+                     **{k: m.get(k, np.nan) for k in AGENT_TABLE_METRICS},
+                     'val_objective_vs_keep_all': m.get('val_objective', np.nan) - m.get('val_mse_full', np.nan)})
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(out_dir, f'agent_runs_{fc_type}_{test}.csv'), index=False)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+    panels = (('val_objective_vs_keep_all', 'Greedy val objective − keep-all MSE\n(< 0: beats keeping every edge)'),
+              ('val_keep_frac_mean', 'Greedy val mean edges kept'),
+              ('agent_minutes_total', 'Agent training minutes'))
+    for ax, (col, title) in zip(axes, panels):
+        for i, (lam, g) in enumerate(df.groupby('sparsity_lambda')):
+            g = g.sort_values('ppo_batch')
+            ax.plot(g['ppo_batch'], g[col], 'o-', color=f'C{i}', label=f'λ={lam:g}')
+        ax.set_xscale('log', base=2)
+        ax.set_xticks(sorted(df['ppo_batch'].unique()))
+        ax.set_xticklabels([str(int(b)) for b in sorted(df['ppo_batch'].unique())])
+        ax.set_xlabel('PPO batch (episodes per iteration)')
+        ax.set_title(title)
+        ax.grid(alpha=0.3)
+    axes[0].axhline(0, color='grey', lw=0.8)
+    axes[1].set_ylim(-0.02, 1.02)
+    axes[0].legend(fontsize=8)
+    fig.suptitle(f'{fc_type} | {test}: PPO agent runs (frozen reward predictor)')
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, f'agent_runs_{fc_type}_{test}.png'), dpi=150)
+    plt.close(fig)
+    return df
+
+
+def agent_curves(cfg, fc_type, test, out_dir):
+    """agent_curves_{FC}_{TEST}.csv/.png: every agent run's log.csv (rollout statistics per PPO iteration) joined with
+    its evals.csv (greedy val / half-B evaluation every eval_every iterations; empty on other iterations), against
+    episodes seen (thousands), so runs with different PPO batch sizes line up."""
+    frames = []
+    for lam, variant in agent_runs(cfg, fc_type, test):
+        agent_dir = stage_dir(cfg, fc_type, test, 'agent', lam, variant)
+        log_path, evals_path = os.path.join(agent_dir, 'log.csv'), os.path.join(agent_dir, 'evals.csv')
+        if not os.path.exists(log_path):
+            continue
+        df = pd.read_csv(log_path)
+        if os.path.exists(evals_path):
+            df = df.merge(pd.read_csv(evals_path), on='iteration', how='left', suffixes=('', '_eval'))
+        batch = agent_config(agent_dir, cfg)['subjects_per_iter']
+        df.insert(0, 'episodes_k', df['iteration'] * batch / 1000)
+        for i, (k, v) in enumerate((('run', run_tag(lam, variant)), ('sparsity_lambda', lam),
+                                    ('variant', variant or ''), ('ppo_batch', batch))):
+            df.insert(i, k, v)
+        frames.append(df)
+    if not frames:
+        return None
+    curves = export_safe(pd.concat(frames, ignore_index=True), f'agent_curves_{fc_type}_{test}.csv')
+    curves.to_csv(os.path.join(out_dir, f'agent_curves_{fc_type}_{test}.csv'), index=False)
+
+    fig, axes = plt.subplots(2, 2, figsize=(13, 8.5))
+    for i, (run, g) in enumerate(curves.groupby('run', sort=False)):
+        color = f'C{i % 10}'
+        label = run_label(g['sparsity_lambda'].iloc[0], g['variant'].iloc[0])
+        if 'p_stop_t0' in g:
+            axes[0, 0].plot(g['episodes_k'], g['p_stop_t0'], color=color, label=label)
+        if 'error_return_mean' in g:
+            axes[0, 1].plot(g['episodes_k'], g['error_return_mean'], color=color, label=f'{label} error')
+            axes[0, 1].plot(g['episodes_k'], g['sparsity_return_mean'], '--', color=color, alpha=0.7,
+                            label=f'{label} sparsity')
+        ev = g.dropna(subset=['val_objective']) if 'val_objective' in g else g.iloc[:0]
+        if len(ev):
+            axes[1, 0].plot(ev['episodes_k'], ev['val_objective'] - ev['val_mse_full'], 'o-', ms=3, color=color,
+                            label=label)
+            axes[1, 1].plot(ev['episodes_k'], ev['val_keep_frac_mean'], 'o-', ms=3, color=color, label=label)
+    titles = (('Mean P(STOP) on the full graph, rollouts', (-0.02, 1.02)),
+              ('Rollout return: error (solid), sparsity (dashed)', None),
+              ('Greedy val objective − keep-all MSE (< 0: beats keep-all)', None),
+              ('Greedy val mean edges kept', (-0.02, 1.02)))
+    for ax, (title, ylim) in zip(axes.flat, titles):
+        ax.set_title(title)
+        ax.set_xlabel('Episodes seen (thousands)')
+        ax.grid(alpha=0.3)
+        if ylim:
+            ax.set_ylim(*ylim)
+    axes[1, 0].axhline(0, color='grey', lw=0.8)
+    axes[0, 0].legend(fontsize=7)
+    axes[0, 1].legend(fontsize=6, ncol=2)
+    fig.suptitle(f'{fc_type} | {test}: PPO training curves')
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, f'agent_curves_{fc_type}_{test}.png'), dpi=150)
+    plt.close(fig)
+    return curves
+
+
 def predictor_check(cfg, fc_type, test):
     """The shared reward predictor's full- vs empty-graph test R² (from predictor/metrics.json), for rl_results.csv."""
     path = os.path.join(stage_dir(cfg, fc_type, test, 'predictor'), 'metrics.json')
@@ -243,17 +412,17 @@ def predictor_check(cfg, fc_type, test):
 
 
 def write_timing(cfg, out_dir):
-    """summary/timing.csv for every FC × test × λ with at least one timed stage (finished or not). Returns the frame."""
+    """summary/timing.csv for every FC × test × run with at least one timed stage (finished or not). Returns the frame."""
     rows = [r for fc_type in cfg['fc_types'] for test in cfg['tests']
-            for lam in (lambda_runs(cfg, fc_type, test) or [sparsity_lambda(cfg)])
-            for r in timing_rows(pipeline_stage_dirs(cfg, fc_type, test, lam), fc=fc_type, test=test,
-                                 sparsity_lambda=lam)]
+            for lam, variant in (agent_runs(cfg, fc_type, test) or [(sparsity_lambda(cfg), run_variant(cfg))])
+            for r in timing_rows(pipeline_stage_dirs(cfg, fc_type, test, lam, variant), fc=fc_type, test=test,
+                                 sparsity_lambda=lam, variant=variant or '')]
     if not rows:
         return None
     df = pd.DataFrame(rows)
     df.to_csv(os.path.join(out_dir, 'timing.csv'), index=False)
-    totals = df[df['component'] == 'total'].pivot_table(index=['fc', 'test', 'sparsity_lambda'], columns='stage',
-                                                         values='minutes')
+    totals = df[df['component'] == 'total'].pivot_table(index=['fc', 'test', 'sparsity_lambda', 'variant'],
+                                                         columns='stage', values='minutes')
     print("Minutes per stage (compute time, summed across resumed sessions):")
     print(totals[[c for c in ('predictor', 'agent', 'final', 'pipeline') if c in totals]].round(1).to_string())
     return df
@@ -274,24 +443,27 @@ def summarize(cfg):
                 print(f"WARNING: {fc_type} {test} reward predictor barely uses FC (full-graph test R² "
                       f"{check['reward_predictor_test_r2_full_graph']:.4f} vs empty "
                       f"{check['reward_predictor_test_r2_empty_graph']:.4f}): the agent runs on it are not meaningful")
+            agent_table(cfg, fc_type, test, out_dir)
+            agent_curves(cfg, fc_type, test, out_dir)
             runs = []
-            for lam in lambda_runs(cfg, fc_type, test):
-                final_dir = stage_dir(cfg, fc_type, test, 'final', lam)
+            for lam, variant in agent_runs(cfg, fc_type, test):
+                final_dir = stage_dir(cfg, fc_type, test, 'final', lam, variant)
                 metrics_path = os.path.join(final_dir, 'metrics.json')
                 if not os.path.exists(metrics_path):
                     continue
                 with open(metrics_path) as f:
-                    row = {**json.load(f), **check}
+                    row = {'variant': variant, **json.load(f), **check}
                 runs.append(row)
-                tag = f'{fc_type}_{test}_{lambda_tag(lam)}'
+                tag = f'{fc_type}_{test}_{run_tag(lam, variant)}'
                 stop_step = np.load(os.path.join(final_dir, 'stop_step_test.npy')).astype(int)
                 eids = np.load(os.path.join(final_dir, 'eids_test.npy'))
                 num_edges = np.load(os.path.join(final_dir, 'stopped_masks_test.npy'), mmap_mode='r').shape[1]
                 keep = keep_levels(stop_step, num_edges, n_steps)
-                plot_keep_hist(keep, f'{fc_type} | {test} | λ={lam:g}', n_steps,
+                plot_keep_hist(keep, f'{fc_type} | {test} | {run_label(lam, variant)}', n_steps,
                                os.path.join(out_dir, f'keep_hist_{tag}.png'))
                 r2_by_keep(final_dir, keep, eids).to_csv(os.path.join(out_dir, f'r2_by_keep_{tag}.csv'), index=False)
-                retention_outputs(cfg, fc_type, test, final_dir, out_dir, tag, f'{fc_type} | {test} | λ={lam:g}')
+                retention_outputs(cfg, fc_type, test, final_dir, out_dir, tag,
+                                  f'{fc_type} | {test} | {run_label(lam, variant)}')
             if runs:
                 plot_vs_topk(cfg, fc_type, test, pd.DataFrame(runs),
                              os.path.join(out_dir, f'rl_vs_topk_{fc_type}_{test}.png'))
@@ -301,7 +473,7 @@ def summarize(cfg):
         return None
     df = pd.DataFrame(rows)
     df.to_csv(os.path.join(out_dir, 'rl_results.csv'), index=False)
-    cols = ['fc', 'test', 'sparsity_lambda', 'reward_predictor_test_r2_full_graph', 'test_r2', 'predictor_test_r2', 'predictor_test_r2_full', 'test_keep_frac_mean',
+    cols = ['fc', 'test', 'sparsity_lambda', 'variant', 'reward_predictor_test_r2_full_graph', 'test_r2', 'predictor_test_r2', 'predictor_test_r2_full', 'test_keep_frac_mean',
             'test_keep_frac_sd', 'pipeline_minutes_total']
     print(df[[c for c in cols if c in df]].to_string(index=False))
     print(f"Summary written to {out_dir}")

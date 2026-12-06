@@ -37,6 +37,13 @@ training:
   early_stop_patience: 40     # was 15: tiny improvements on the plateau kept resetting it, then it stopped there
   early_stop_min_delta: 0.0
   early_stop_min_epochs: 80   # no early stop before epoch 80: healthy runs leave the plateau by epoch 22-57
+  collapse_retry:             # 2026-12-06: GF keep 1.0 seed 4 stayed on the plateau in every version (an init problem)
+    max_retries: 1            # a run that never left the plateau is retrained once with seed + 1000 (same split);
+                              # the attempt with the lower val loss is kept. Skipped at keep 0.0 (no FC to use).
+                              # For DSST (FC adds little) healthy runs may retry too: costs time, never a worse model
+    ref_epochs: 15            # plateau level = best val loss over the first 15 epochs
+    min_drop: 0.02            # escaped = best val loss >= 0.02 below it (top-K v2 GF: keep 0 / collapsed runs
+                              # 0.003-0.006, every healthy run >= 0.042)
   compile: false
   num_workers: 0          # pyg loader only
   loader: tensor          # tensor | pyg; identical results

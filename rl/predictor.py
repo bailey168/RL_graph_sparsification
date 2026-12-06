@@ -128,7 +128,7 @@ def run_predictor(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
            **{k: saved[k] for k in saved if k.split('_')[0] in ('train', 'val', 'test')},
            'test_r2_full_graph': float(random['r2'].iloc[0]), 'test_r2_empty_graph': float(random['r2'].iloc[-1]),
            'predictor_uses_fc': fc_gain >= MIN_FC_GAIN,
-           **res['best_values'], **timer.flat()}
+           **res['best_values'], **res.get('retry', {}), **timer.flat()}
     write_json(os.path.join(out_dir, 'metrics.json'), row)   # written last: marks the stage as complete
     return row
 

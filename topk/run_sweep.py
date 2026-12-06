@@ -15,6 +15,7 @@ Example:
 import argparse
 import fcntl
 import gc
+import io
 import json
 import os
 import sys
@@ -38,7 +39,7 @@ from common.data import SPLITS, extract_arrays, load_subject_table, make_split, 
 from common.graphs import build_graphs
 from common.loader import GraphTensors, TensorLoader
 from common.models import build_model, graph_format
-from common.train import fit
+from common.train import fit_with_retry
 from common.utils import set_deterministic_training
 from topk.sparsify import (edge_retention, is_redundant, num_kept_edges, shared_edge_indices, tile_mask,
                            topk_edge_indices)
@@ -154,11 +155,30 @@ def write_json(path, obj):
 
 
 def append_row(path, row):
-    """Append one row; the file lock lets several processes (e.g. parallel studies) share one CSV."""
-    with open(path, 'a', newline='') as f:
+    """Append one row; the file lock lets several processes (e.g. parallel studies) share one CSV.
+
+    Rows are aligned to the existing header (a missing column is left empty). A row with columns the file doesn't
+    have yet (e.g. 'attempts' appended to a results.csv written before the collapse retry) rewrites the file with the
+    union of columns, so old and new rows stay aligned.
+    """
+    with open(path, 'a+', newline='') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
-            pd.DataFrame([row]).to_csv(f, header=f.tell() == 0, index=False)
+            new = pd.DataFrame([row])
+            f.seek(0)
+            header = f.readline().rstrip('\r\n')
+            if not header:
+                new.to_csv(f, index=False)
+            else:
+                columns = pd.read_csv(io.StringIO(header + '\n')).columns.tolist()
+                if set(new.columns) <= set(columns):
+                    new.reindex(columns=columns).to_csv(f, header=False, index=False)
+                else:
+                    f.seek(0)
+                    merged = pd.concat([pd.read_csv(f), new], ignore_index=True)
+                    f.seek(0)
+                    f.truncate()
+                    merged.to_csv(f, index=False)
             f.flush()
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
@@ -181,11 +201,13 @@ def run_one(cfg, fc_type, test, mask, keep_frac, seed, prepared, preprocessors, 
                                 graph_format(cfg['model']))
 
     staged = stage_graphs(graphs, train_cfg, device)
-    generator = set_deterministic_training(seed)
-    loaders = make_loaders(staged, train_cfg['batch_size'], train_cfg['num_workers'], generator)
-    model = build_model(cfg['model'], num_nodes, demo_dim=prepared['train']['demo'].shape[1])
 
-    result = fit(model, loaders, train_cfg, device, preprocessors['y'])
+    def build(attempt_seed):   # the split and graphs are fixed; a retry only changes initialisation and shuffling
+        generator = set_deterministic_training(attempt_seed)
+        loaders = make_loaders(staged, train_cfg['batch_size'], train_cfg['num_workers'], generator)
+        return build_model(cfg['model'], num_nodes, demo_dim=prepared['train']['demo'].shape[1]), loaders
+
+    model, result = fit_with_retry(build, train_cfg, device, preprocessors['y'], seed, expect_fc=keep_frac > 0)
 
     os.makedirs(run_dir, exist_ok=True)
     torch.save(model.state_dict(), os.path.join(run_dir, 'model.pt'))
@@ -197,6 +219,7 @@ def run_one(cfg, fc_type, test, mask, keep_frac, seed, prepared, preprocessors, 
 
     row = result_row(fc_type, test, mask, keep_frac, num_edges, seed, split_seed, graphs, result['best_epoch'],
                      result['epochs_run'], result['metrics'], result['minutes'])
+    row.update(attempts=result['attempts'], escaped_plateau=result['escaped_plateau'])
     write_json(os.path.join(run_dir, 'metrics.json'), row)   # written last: marks the run as complete
     return row
 

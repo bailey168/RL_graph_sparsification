@@ -12,6 +12,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from common.config import load_config
+from common.export_results import check_table
+from rl.setup import agent_runs, lambda_runs, run_tag
 from rl.summarize import topk_results_path
 from test_topk_pipeline import make_fake_csv
 
@@ -150,6 +153,63 @@ def test_rl_pipeline_end_to_end(tmp_path):
     for f in files:
         if f.endswith('.csv'):
             assert not any('eid' in c.lower() for c in pd.read_csv(exported / f).columns), f
+
+    # A variant agent (PPO batch-size ablation: rl.variant) without a final GNN, in lam0.02_bs8/
+    proc = run_stage(tmp_path, 'train_agent.py', lam, 'rl.variant=bs8', 'rl.ppo.subjects_per_iter=8',
+                     'rl.ppo.patience=4', '--iterations', '2')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    variant_metrics = json.loads((base / 'lam0.02_bs8' / 'agent' / 'metrics.json').read_text())
+    assert variant_metrics['variant'] == 'bs8' and variant_metrics['ppo_batch'] == 8
+    assert variant_metrics['episodes'] == 8 * variant_metrics['iterations_run']
+    cfg = load_config(os.path.join(ROOT, 'configs', 'rl.yaml'), [f'paths.output_dir={tmp_path / "out"}'])
+    assert agent_runs(cfg, 'FC21', 'GF') == [(0.0, None), (0.02, None), (0.02, 'bs8')]
+    assert lambda_runs(cfg, 'FC21', 'GF') == [0.0, 0.02]
+
+    # Removal-order diagnostic on every finished agent, then the summary (agent tables and curves)
+    proc = run_stage(tmp_path, 'diagnose_removal.py')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    quality = pd.read_csv(summary / 'removal_quality_FC21_GF.csv')
+    orders = {'weak_fc_first', 'random', 'agent_lam0', 'agent_lam0.02', 'agent_lam0.02_bs8'}
+    assert set(quality['order']) == orders
+    for (split, order), g in quality.groupby(['split', 'order']):
+        assert g['level'].tolist() == list(range(21)), (split, order)
+        assert g['keep_frac'].iloc[0] == 1.0 and g['keep_frac'].iloc[-1] == 0.0
+        assert g['delta_mse'].iloc[0] == 0.0
+    # Every order starts from the full graph and ends at the empty graph: same predictions there
+    for level in (0, 20):
+        assert quality[(quality['split'] == 'val') & (quality['level'] == level)]['mse'].nunique() == 1
+    agent_rows = quality[quality['order'].str.startswith('agent_') & (quality['level'] < 20)]
+    assert agent_rows['p_stop_mean'].between(0, 1).all()
+    assert quality.loc[~quality['order'].str.startswith('agent_'), 'p_stop_mean'].isna().all()
+    objective = pd.read_csv(summary / 'removal_objective_FC21_GF.csv')
+    assert len(objective) == 3 * 3 and set(objective['order']) == {'agent', 'weak_fc_first', 'random'}
+    assert (objective['val_gain_vs_keep_all'] <= 1e-9).all()   # level 0 (keep all) is always a candidate
+    assert (summary / 'removal_quality_FC21_GF.png').exists()
+
+    proc = subprocess.run([sys.executable, os.path.join(ROOT, 'rl', 'summarize.py'), '--config',
+                           os.path.join(ROOT, 'configs', 'rl.yaml'), '--set', f'paths.output_dir={tmp_path / "out"}',
+                           f'paths.export_dir={tmp_path / "export"}', f'paths.region_dir={os.path.join(ROOT, "region_names")}',
+                           f'paths.topk_results={tmp_path / "topk.csv"}'], capture_output=True, text=True, cwd=ROOT)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    runs = pd.read_csv(summary / 'agent_runs_FC21_GF.csv')
+    assert runs['run'].tolist() == ['lam0', 'lam0.02', 'lam0.02_bs8']
+    assert runs.set_index('run').loc['lam0.02_bs8', 'ppo_batch'] == 8
+    assert runs.set_index('run').loc['lam0.02', 'ppo_batch'] == 32   # from the agent's config.yaml snapshot
+    assert (runs['episodes_k'] == runs['iterations_run'] * runs['ppo_batch'] / 1000).all()
+    assert (summary / 'agent_runs_FC21_GF.png').exists() and (summary / 'agent_curves_FC21_GF.png').exists()
+    curves = pd.read_csv(summary / 'agent_curves_FC21_GF.csv')
+    assert set(curves['run']) == {'lam0', 'lam0.02', 'lam0.02_bs8'}
+    assert {'p_stop_t0', 'val_objective', 'episodes_k'} <= set(curves.columns)
+    assert sorted(pd.read_csv(summary / 'rl_results.csv')['sparsity_lambda']) == [0.0, 0.02]   # no final for bs8
+    assert 'lam0.02_bs8' in set(pd.read_csv(summary / 'timing.csv').fillna('')
+                                .apply(lambda r: run_tag(r['sparsity_lambda'], r['variant'] or None), axis=1))
+    files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
+    for f in ('removal_quality_FC21_GF.csv', 'removal_objective_FC21_GF.csv', 'agent_runs_FC21_GF.csv',
+              'agent_curves_FC21_GF.csv'):
+        assert f'summary/{f}' in files, files
+    for f in files:
+        if f.endswith('.csv'):
+            check_table(pd.read_csv(exported / f), f)   # the exporter's participant-data guard
 
     # Reruns skip finished stages
     for script in ('predictor.py', 'train_agent.py', 'final_gnn.py'):

@@ -110,3 +110,18 @@ def test_sweep_end_to_end(tmp_path):
     assert 'results.csv' in files and 'summary/test_r2_vs_keep.png' in files, files
     assert 'summary/loss_curves.csv' in files and 'summary/collapsed_runs.csv' in files, files
     assert all(f == 'results.csv' or f.startswith('summary/') for f in files), files
+
+
+def test_sweep_collapse_retry(tmp_path):
+    """training.collapse_retry through run_one: with a drop no run can reach, every keep > 0 run is retrained once
+    (seed + 1000) and keep 0.0 never is; results.csv records the attempts."""
+    make_fake_csv(tmp_path / 'data')
+    proc = run_sweep(tmp_path, 'training.collapse_retry.max_retries=1', 'training.collapse_retry.ref_epochs=1',
+                     'training.collapse_retry.min_drop=10', '--keep', '0.0', '1.0', '--seeds', '0', '--fc', 'FC21',
+                     '--masks', 'personal')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout.count('retrying with seed 1000') == 1, proc.stdout
+    results = pd.read_csv(tmp_path / 'out' / 'results.csv').set_index('keep_frac')
+    assert results.loc[1.0, 'attempts'] == 2 and results.loc[0.0, 'attempts'] == 1
+    assert not results['escaped_plateau'].any()
+    assert results.loc[1.0, 'epochs_run'] == 3

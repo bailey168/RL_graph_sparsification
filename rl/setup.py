@@ -8,6 +8,7 @@ Every stage recomputes this deterministically from the config, so stages can run
 import argparse
 import glob
 import os
+import re
 from dataclasses import dataclass
 
 import joblib
@@ -63,11 +64,24 @@ def load_cli_config(args):
     return cfg, fc_types, tests
 
 
-LAMBDA_STAGES = ('agent', 'final')   # depend on rl.sparsity_lambda; the predictor (and splits/) are shared
+LAMBDA_STAGES = ('agent', 'final')   # depend on rl.sparsity_lambda (and rl.variant); the predictor and splits/ are shared
+VARIANT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]*$')
 
 
 def sparsity_lambda(cfg):
     return float(cfg['rl'].get('sparsity_lambda', 0.0))
+
+
+def run_variant(cfg):
+    """rl.variant: optional tag for an agent run that differs in something other than λ (e.g. 'bs1024' for the PPO
+    batch-size ablation). None (default) = the main run. Letters, digits and '-' only."""
+    variant = cfg['rl'].get('variant')
+    if variant in (None, ''):
+        return None
+    variant = str(variant)
+    if not VARIANT_RE.match(variant):
+        raise ValueError(f"rl.variant must be letters, digits and '-' (got {variant!r})")
+    return variant
 
 
 def lambda_tag(value):
@@ -75,30 +89,55 @@ def lambda_tag(value):
     return f'lam{float(value):g}'
 
 
-def stage_dir(cfg, fc_type, test, stage=None, lam=None):
-    """{output_dir}/{FC}/{TEST}[/predictor | /lam{λ}/agent | /lam{λ}/final]; λ defaults to rl.sparsity_lambda."""
+def run_tag(lam, variant=None):
+    """Directory/file tag of one agent run: lam0.04, or lam0.04_bs1024 for a variant."""
+    return lambda_tag(lam) + (f'_{variant}' if variant else '')
+
+
+def stage_dir(cfg, fc_type, test, stage=None, lam=None, variant=None):
+    """{output_dir}/{FC}/{TEST}[/predictor | /{run}/agent | /{run}/final], run = lam{λ}[_{variant}].
+
+    With lam=None the run comes from the config (rl.sparsity_lambda and rl.variant); an explicit lam names a run
+    together with variant (None = the main run)."""
     path = os.path.join(cfg['paths']['output_dir'], fc_type, test)
     if stage is None:
         return path
     if stage in LAMBDA_STAGES:
-        path = os.path.join(path, lambda_tag(sparsity_lambda(cfg) if lam is None else lam))
+        if lam is None:
+            lam, variant = sparsity_lambda(cfg), run_variant(cfg)
+        path = os.path.join(path, run_tag(lam, variant))
     return os.path.join(path, stage)
 
 
-def pipeline_stage_dirs(cfg, fc_type, test, lam=None):
+def pipeline_stage_dirs(cfg, fc_type, test, lam=None, variant=None):
     """{stage: dir} for the three trained stages, in pipeline order (used for timing)."""
-    return {stage: stage_dir(cfg, fc_type, test, stage, lam) for stage in STAGES}
+    return {stage: stage_dir(cfg, fc_type, test, stage, lam, variant) for stage in STAGES}
+
+
+def parse_run_tag(name):
+    """'lam0.04' -> (0.04, None), 'lam0.04_bs1024' -> (0.04, 'bs1024'); None if name is not a run directory."""
+    if not name.startswith('lam'):
+        return None
+    lam, _, variant = name[len('lam'):].partition('_')
+    try:
+        lam = float(lam)
+    except ValueError:
+        return None
+    if variant and not VARIANT_RE.match(variant):
+        return None
+    return lam, variant or None
+
+
+def agent_runs(cfg, fc_type, test):
+    """Sorted (λ, variant) of every run directory under {output_dir}/{FC}/{TEST}/ (variant None = the main run)."""
+    runs = [parse_run_tag(os.path.basename(p)) for p in glob.glob(os.path.join(stage_dir(cfg, fc_type, test), 'lam*'))
+            if os.path.isdir(p)]
+    return sorted((r for r in runs if r is not None), key=lambda r: (r[0], r[1] or ''))
 
 
 def lambda_runs(cfg, fc_type, test):
-    """Sorted sparsity_lambda values with a lam{λ}/ dir under {output_dir}/{FC}/{TEST}/."""
-    lams = []
-    for path in glob.glob(os.path.join(stage_dir(cfg, fc_type, test), 'lam*')):
-        try:
-            lams.append(float(os.path.basename(path)[len('lam'):]))
-        except ValueError:
-            continue
-    return sorted(lams)
+    """Sorted λ values of the main runs (no variant)."""
+    return [lam for lam, variant in agent_runs(cfg, fc_type, test) if variant is None]
 
 
 def split_halves(n_train, agent_frac, seed):

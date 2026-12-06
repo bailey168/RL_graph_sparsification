@@ -18,7 +18,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 from common.config import snapshot
 from common.models import build_model
-from common.train import fit
+from common.train import fit, fit_with_retry
 from common.tuning import (config_from_params, count_states, flatten_values, is_new_best, make_study,
                            progress_callback, pruning_callback, remaining_trials, save_study_outputs, suggest_config)
 from common.utils import calc_r2_corr, set_deterministic_training
@@ -114,14 +114,21 @@ def run_fixed_training(cfg, out_dir, label, data, sets, masks, device):
     """Train one GNN with the fixed cfg['model'] / cfg['training'] (no Optuna) and write its outputs into out_dir.
 
     Same files as the best trial of run_masked_study (model.pt, losses.csv, test_predictions.csv, best_trial.json,
-    config.yaml), minus the study files. Returns a dict with the same keys as run_masked_study.
+    config.yaml), minus the study files. Returns a dict with the same keys as run_masked_study, plus 'retry'
+    ({attempts, escaped_plateau}: a run that stays on the demographics plateau is retried, common.train.fit_with_retry).
     """
     os.makedirs(out_dir, exist_ok=True)
     start = time.time()
-    loaders = make_masked_loaders(sets, masks, data, cfg['training']['batch_size'], cfg['rl']['seed'],
-                                  cfg['rl']['n_steps'])
-    model = build_model(cfg['model'], data.num_nodes, data.demo_dim)
-    result = fit(model, loaders, cfg['training'], device, data.preprocessors['y'])
+
+    def build(attempt_seed):   # a retry changes initialisation, shuffling and mask draws, not the subjects or masks
+        loaders = make_masked_loaders(sets, masks, data, cfg['training']['batch_size'], attempt_seed,
+                                      cfg['rl']['n_steps'])
+        return build_model(cfg['model'], data.num_nodes, data.demo_dim), loaders
+
+    # masks['train'] None = random masks (the predictor); else the agent's masks, which may remove every edge
+    expect_fc = masks['train'] is None or bool(masks['train'].any())
+    model, result = fit_with_retry(build, cfg['training'], device, data.preprocessors['y'], cfg['rl']['seed'],
+                                   expect_fc=expect_fc)
     write_best_artifacts(out_dir, None, model, result)
     with open(os.path.join(out_dir, 'config.yaml'), 'w') as f:
         yaml.safe_dump(snapshot(cfg, label=label, gnn_tuning='fixed'), f, sort_keys=False)
@@ -130,6 +137,7 @@ def run_fixed_training(cfg, out_dir, label, data, sets, masks, device):
         torch.cuda.empty_cache()
     return {'saved': read_best_trial(out_dir), 'best_trial': None, 'best_val_loss': result['best_val_loss'],
             'states': {'complete': 1, 'pruned': 0, 'failed': 0}, 'best_values': {},
+            'retry': {'attempts': result['attempts'], 'escaped_plateau': result['escaped_plateau']},
             'study_minutes': (time.time() - start) / 60.0}
 
 

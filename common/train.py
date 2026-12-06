@@ -138,3 +138,66 @@ def fit(model, loaders, train_cfg, device, y_preprocessor, epoch_callback=None):
         'test_predictions': test_out,
         'minutes': (time.time() - start) / 60.0,
     }
+
+
+def escaped_plateau(val_losses, ref_epochs=15, min_drop=0.02):
+    """True if the run left the demographics-only plateau: its best val loss is at least min_drop below its best val
+    loss over the first ref_epochs epochs.
+
+    GATv2 runs fit the demographics within ~5 epochs and only later start using FC. On the top-K v2 GF runs
+    (PLAN.md, 2026-12-06) this drop was 0.003-0.006 for keep 0.0 runs and for the collapsed run, and >= 0.042 for every
+    healthy run (keep 0.2-1.0, the RL predictor and final GNNs), so 0.02 separates them. A run no longer than
+    ref_epochs can't be judged and counts as escaped (no retry).
+    """
+    val_losses = np.asarray(val_losses, dtype=float)
+    if len(val_losses) <= ref_epochs:
+        return True
+    return bool(val_losses[:ref_epochs].min() - val_losses.min() >= min_drop)
+
+
+def retry_settings(train_cfg):
+    """training.collapse_retry with defaults; max_retries 0 (or no block) turns the retry off."""
+    c = dict(train_cfg.get('collapse_retry') or {})
+    return {'max_retries': int(c.get('max_retries', 0)), 'ref_epochs': int(c.get('ref_epochs', 15)),
+            'min_drop': float(c.get('min_drop', 0.02))}
+
+
+RETRY_SEED_STRIDE = 1000   # attempt a trains with seed + 1000·a (the data split is fixed by the caller)
+
+
+def fit_with_retry(build, train_cfg, device, y_preprocessor, seed, expect_fc=True):
+    """fit(), retried with a new initialisation seed when the run never left the demographics plateau.
+
+    build(attempt_seed) must seed everything with attempt_seed and return (model, loaders); the data split must not
+    depend on it. Attempts stop as soon as one escapes the plateau (escaped_plateau), when expect_fc is False (e.g.
+    keep 0.0: no FC to use) or after training.collapse_retry.max_retries retries. Returns (model, result) of the attempt
+    with the lowest best val loss, so a retry never gives a worse model; result gains 'attempts', 'escaped_plateau'
+    (of the returned attempt), 'first_best_val_loss' and 'minutes' summed over attempts.
+    """
+    settings = retry_settings(train_cfg)
+    best = None
+    first_loss, minutes = None, 0.0
+    for attempt in range(settings['max_retries'] + 1):
+        attempt_seed = seed + RETRY_SEED_STRIDE * attempt
+        model, loaders = build(attempt_seed)
+        result = fit(model, loaders, train_cfg, device, y_preprocessor)
+        escaped = escaped_plateau(result['history']['val_loss'], settings['ref_epochs'], settings['min_drop'])
+        result.update(escaped_plateau=escaped, attempt_seed=attempt_seed)
+        minutes += result['minutes']
+        if first_loss is None:
+            first_loss = result['best_val_loss']
+        if best is None or result['best_val_loss'] < best[1]['best_val_loss']:
+            if best is not None:
+                best[0].cpu()
+            best = (model, result)
+        else:
+            model.cpu()
+        attempts = attempt + 1
+        if escaped or not expect_fc:
+            break
+        if attempt < settings['max_retries']:
+            print(f"  Run stayed on the demographics plateau (best val loss {result['best_val_loss']:.4f}); "
+                  f"retrying with seed {seed + RETRY_SEED_STRIDE * (attempt + 1)}", flush=True)
+    model, result = best
+    result.update(attempts=attempts, first_best_val_loss=first_loss, minutes=minutes)
+    return model, result

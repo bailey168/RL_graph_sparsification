@@ -31,8 +31,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from rl.env import PruningEnv
 from rl.ppo import greedy_metrics, run_greedy
 from rl.predictor import STUDY_FILES, clear_stage
-from rl.setup import (SPLITS, base_parser, get_device, load_cli_config, load_rl_data, pipeline_stage_dirs,
-                      sparsity_lambda, stage_dir)
+from rl.setup import (SPLITS, base_parser, get_device, load_cli_config, load_rl_data, pipeline_stage_dirs, run_tag,
+                      run_variant, sparsity_lambda, stage_dir)
 from rl.study import gnn_tuning_mode, train_stage_gnn
 from rl.summarize import auto_summarize
 from rl.train_agent import load_agent, load_frozen_predictor
@@ -78,6 +78,7 @@ def run_final(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
     saved = res['saved']
     keep = {name: masks[name].sum(1).float() / data.num_edges for name in SPLITS}
     row = {'fc': fc_type, 'test': test, 'stage': 'final', 'sparsity_lambda': sparsity_lambda(cfg),
+           'variant': run_variant(cfg),
            'n_train': len(sets['train']), 'n_val': len(sets['val']), 'n_test': len(sets['test']),
            **{f'{name}_keep_frac_mean': keep[name].mean().item() for name in SPLITS},
            **{f'{name}_keep_frac_sd': keep[name].std().item() for name in SPLITS},
@@ -86,7 +87,7 @@ def run_final(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
            'n_trials_complete': res['states']['complete'], 'n_pruned': res['states']['pruned'],
            'n_failed': res['states']['failed'], 'study_minutes': res['study_minutes'],
            **{k: saved[k] for k in saved if k.split('_')[0] in SPLITS},
-           **predictor_metrics, **res['best_values'], **timer.flat(),
+           **predictor_metrics, **res['best_values'], **res.get('retry', {}), **timer.flat(),
            **pipeline_timing(pipeline_stage_dirs(cfg, fc_type, test))}
     write_json(os.path.join(out_dir, 'metrics.json'), row)   # written last: marks the stage as complete
     return row
@@ -122,7 +123,7 @@ def main():
                 print(f"[{fc_type}|{test}] Final GNN complete, skipping")
                 continue
             print(f"\n=== {fc_type} | {test} | final GNN on agent-stopped graphs | "
-                  f"sparsity_lambda={sparsity_lambda(cfg):g} ===")
+                  f"{run_tag(sparsity_lambda(cfg), run_variant(cfg))} ===")
             try:
                 timer = StageTimer(out_dir, device)
                 with timer.section('load_data'):

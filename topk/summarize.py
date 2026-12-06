@@ -180,7 +180,8 @@ def plot_loss_curves(losses, out_dir):
         save_fig(fig, os.path.join(out_dir, f'loss_curves_{fc}_{test}.png'))
 
 
-COLLAPSE_COLUMNS = ['fc', 'test', 'mask', 'keep_frac', 'seed', 'val_r2', 'test_r2', 'best_epoch', 'epochs_run']
+COLLAPSE_COLUMNS = ['fc', 'test', 'mask', 'keep_frac', 'seed', 'val_r2', 'test_r2', 'best_epoch', 'epochs_run',
+                    'attempts', 'escaped_plateau']   # attempts > 1: still collapsed after the retry
 MIN_FC_GAIN = 0.01   # below this, FC adds too little over demographics to tell a collapse from seed noise (e.g. DSST)
 
 

@@ -45,6 +45,10 @@ training:
   early_stop_patience: 40     # same as configs/topk_gat.yaml (2026-12-06)
   early_stop_min_delta: 0.0
   early_stop_min_epochs: 80   # no early stop before epoch 80 (past the demographics plateau)
+  collapse_retry:             # same as configs/topk_gat.yaml (2026-12-06): reward predictor and final GNN
+    max_retries: 1            # a run that never left the demographics plateau is retrained once with seed + 1000
+    ref_epochs: 15
+    min_drop: 0.02
   compile: false
   num_workers: 0          # pyg loader only
   loader: tensor          # tensor | pyg; identical results
@@ -61,6 +65,9 @@ rl:
                           # decrease, so an episode earns λ·(1 − keep). λ ≈ the scaled MSE (≈ R²) the agent may give
                           # up to remove every edge. 0 = prediction-only reward (the first run). Planned sweep:
                           # --set rl.sparsity_lambda=0.005 | 0.01 | 0.02 | 0.04; agent/final outputs go to lam{λ}/.
+  variant: null           # optional run tag for agent runs that differ in something other than λ: agent/final go to
+                          # lam{λ}_{variant}/ (e.g. --set rl.variant=bs1024 rl.ppo.subjects_per_iter=1024 rl.ppo.patience=40
+                          # for the PPO batch-size ablation, 2026-12-06). Letters, digits and '-'. null = lam{λ}/
   gnn_tuning: fixed       # fixed | optuna: GATv2 for the reward predictor and the final GNN. fixed = one run with the
                           # model / training blocks below (no Optuna); optuna = one study per stage (optuna: block)
 

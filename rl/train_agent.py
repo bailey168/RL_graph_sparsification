@@ -7,7 +7,7 @@ the train/val gap); the checkpoint with the lowest val objective = MSE − λ·(
 predictor, scaled target; minus the greedy return, so it is plain val MSE when λ = 0) is kept, and training stops
 after `patience` evaluations without improvement.
 
-Output in {output_dir}/{FC}/{TEST}/lam{λ}/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
+Output in {output_dir}/{FC}/{TEST}/lam{λ}[_{rl.variant}]/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
 evaluations, incl. eval seconds), best.pt (policy), last.pt (resume state), config.yaml, plots/learning_curves.png,
 timing.json (minutes per component, accumulated across resumes), metrics.json (written last; val/test
 frozen-predictor metrics of the best agent, plus time_*_min). A run without metrics.json resumes from last.pt.
@@ -38,7 +38,8 @@ from rl.env import PruningEnv
 from rl.policy import ActorCritic
 from rl.ppo import collect_rollout, greedy_metrics, ppo_update, run_greedy
 from rl.predictor import clear_stage
-from rl.setup import base_parser, get_device, load_cli_config, load_rl_data, sparsity_lambda, stage_dir
+from rl.setup import (base_parser, get_device, load_cli_config, load_rl_data, run_tag, run_variant, sparsity_lambda,
+                      stage_dir)
 from rl.study import load_trained_gnn
 from rl.timing import TIMING_FILE, StageTimer
 from topk.run_sweep import append_row, free_memory, write_json
@@ -212,9 +213,11 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
             metrics.update(greedy_metrics(run_greedy(policy, env, data.sets[name], batch_size), data.sets[name],
                                           y_pre, data.num_edges, f'{name}_', lam))
     timer.finish()
-    row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam,
-           'best_iteration': state['best_iteration'],
-           'iterations_run': state['iteration'], 'n_agent': len(agent_set), 'minutes': (time.time() - start) / 60,
+    row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam, 'variant': run_variant(cfg),
+           'best_iteration': state['best_iteration'], 'iterations_run': state['iteration'],
+           'ppo_batch': ppo_cfg['subjects_per_iter'], 'ppo_patience': ppo_cfg['patience'],
+           'episodes': state['iteration'] * ppo_cfg['subjects_per_iter'],
+           'n_agent': len(agent_set), 'minutes': (time.time() - start) / 60,
            **metrics, **timer.flat()}
     write_json(os.path.join(agent_dir, 'metrics.json'), row)   # written last: marks the stage as complete
     return row
@@ -238,7 +241,9 @@ def main():
             if os.path.exists(os.path.join(agent_dir, 'metrics.json')):
                 print(f"[{fc_type}|{test}] Agent complete, skipping")
                 continue
-            print(f"\n=== {fc_type} | {test} | PPO agent | sparsity_lambda={sparsity_lambda(cfg):g} ===")
+            print(f"\n=== {fc_type} | {test} | PPO agent | {run_tag(sparsity_lambda(cfg), run_variant(cfg))} | "
+                  f"{cfg['rl']['ppo']['subjects_per_iter']} subjects/iteration, patience "
+                  f"{cfg['rl']['ppo']['patience']} ===")
             try:
                 timer = StageTimer(agent_dir, device)
                 with timer.section('load_data'):

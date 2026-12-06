@@ -334,9 +334,12 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] Loss-curve plots + collapse flag in the top-K and RL summaries, and a predictor sanity check (2026-12-06). 114 fast tests pass
 - [x] Diagnose (2026-12-06): loss curves confirm the plateau cause; the collapsed runs were early-stopped before leaving it
 - [x] Fix (2026-12-06): `early_stop_min_epochs` (80) + patience 40, lr back to 0.005, max_epochs 300 for all GATv2 runs. 124 fast tests pass
-- [ ] GF top-K sweep with the fix → `topk_gat_v2` (30 runs, ~7.8 h); `collapsed_runs.csv` should be empty
-- [ ] RL v3 → `rl_ppo_v3`: predictor (check `predictor_uses_fc`, no "barely uses FC" warning), then agent + final for λ ∈ {0.005, 0.01, 0.02, 0.04}
-- [ ] Compare the RL curve with top-K in `rl_vs_topk_FC55_GF.png`; then decide on Optuna / masked-FC-row node features / collapse retries
+- [x] GF top-K sweep with the fix → `topk_gat_v2` (2026-12-06): 29 of 30 healthy; keep 1.0 seed 4 still collapsed (see "Results and diagnosis (2026-12-06, top-K v2 / RL v3)")
+- [x] RL v3 → `rl_ppo_v3` (2026-12-06): predictor uses FC; the agent keeps every edge at λ ≤ 0.02 and is all-or-nothing at λ = 0.04
+- [x] Collapse retry, removal-order diagnostic, agent training curves + agent-runs table in the summary, `rl.variant` run dirs for the PPO batch-size ablation (2026-12-06, later). 154 fast tests pass
+- [ ] Rerun GF keep 1.0 seed 4 with the retry (`--keep 1.0 --seeds 4 --overwrite`); `collapsed_runs.csv` should be empty
+- [ ] PPO batch-size ablation (agent only, λ 0.02 / 0.04 × batch 1024 / 2048, patience matched by episodes) → `lam{λ}_bs{batch}/`
+- [ ] `rl/diagnose_removal.py` on all agents + `rl/summarize.py`; then decide the RL fix (e.g. a |FC| feature / prior in the edge head)
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -503,3 +506,56 @@ pytest tests && pytest -m slow                                                  
 | Not now | Collapse-retry safety net (check `collapsed_runs.csv` after the reruns first); Optuna (each trial has the same early-stopping rule and collapses are partly random, so it would select for lucky escapes; fair once training is reliable); masked-FC-row node features (would let FC enter directly; a later architecture option) |
 
 **Outputs.** `RL_outputs/topk_gat_v2` and `RL_outputs/rl_ppo_v3` (`paths.topk_results.fixed` points at topk_gat_v2). `topk_gat`, `topk_gat_lr1e-3`, `rl_ppo` and `rl_ppo_v2` are kept as they are. Tests: new `tests/test_utils.py` (min_epochs delays the stop, keeps the best state, and a minimum below the escape epoch doesn't help).
+
+## Results and diagnosis (2026-12-06, top-K v2 / RL v3)
+**Top-K v2** (`code_outputs/topk_gat_v2/`, lr 0.005, min 80 epochs, patience 40): the early-stopping fix rescued 2 of
+the 3 collapsed runs. Keep 1.0 seed 4 still collapsed (val R² 0.034, best epoch 188 of 228): it collapsed in every
+version (patience 15, lr 0.001, now), so it comes from that seed's initialisation. Healthy test R², mean over seeds:
+
+| keep | 0 | 0.2 | 0.4 | 0.6 | 0.8 | 1.0 |
+|---|---|---|---|---|---|---|
+| test R² | 0.031 | 0.075 | 0.085 | 0.087 | 0.093 | 0.098 (n = 4, seed 4 left out) |
+
+**RL v3** (`code_outputs/rl_ppo_v3/`):
+- Reward predictor uses FC: test R² 0.087 full graph vs 0.029 empty. It left the demographics plateau only at epoch 137
+  (best epoch 201): the min-epochs / patience fix is what saved it.
+- The agent keeps every edge at λ = 0.005 / 0.01 / 0.02 (final GNN test R² 0.094–0.096, the same as the full graph on
+  split seed 0). At λ = 0.04 it is all-or-nothing: 89% of test subjects keep everything, 3.6% go to 0 edges, test R²
+  0.090.
+- Diagnosis (back-of-envelope from the predictor's top-|FC| curve): keeping the top 60% by |FC| costs ~0.007 R², while
+  λ = 0.04 pays 0.016 for it, so "weakest |FC| first, stop at 60%" would beat keep-all (slightly at λ = 0.02 too).
+  Random removal costs ~0.003 R² per step vs a bonus of 0.002 per step at λ = 0.04. So the agent's edge ranking looks
+  close to random, and STOP-at-once is the right answer to it: the problem is the remover, not STOP. Likely cause: the
+  edge head sees z-scored FC (population mean removed) and node-ID embeddings, never raw |FC|; once P(STOP) is high the
+  ranking gets little gradient.
+
+## Change (2026-12-06, later): collapse retry, removal-order diagnostic, PPO batch-size ablation (user decisions)
+- **RL: diagnostic first**, no policy change yet. `rl/diagnose_removal.py` ignores STOP and forces all 20 removal steps
+  with (a) each agent's greedy removal order, (b) weakest raw |FC| first (top-K rule), (c) random, scored by the frozen
+  predictor on val and test. Writes `removal_quality_{FC}_{TEST}.csv/.png` (R², MSE, ΔMSE, agent P(STOP) per level) and
+  `removal_objective_{FC}_{TEST}.csv` (per agent run: the best single keep level of each order by val objective, vs the
+  agent's own greedy result and keep-all). The fix (e.g. a |FC| feature or prior in the edge head) is decided after.
+- **Collapse retry** (`common.train.fit_with_retry`, `training.collapse_retry`): a run whose best val loss is not at least
+  0.02 below its best over the first 15 epochs (top-K v2: keep 0 / collapsed 0.003–0.006, every healthy run ≥ 0.042)
+  is retrained once with seed + 1000 (same split); the attempt with the lower val loss is kept. Skipped at keep 0.0 /
+  all-empty agent masks. On in `topk_gat.yaml` and `rl.yaml` (predictor, final GNN), off in `topk.yaml` (GCN); Optuna
+  paths untouched. `results.csv` / stage metrics get `attempts`, `escaped_plateau`; `collapsed_runs.csv` shows
+  `attempts`. `append_row` now aligns rows to the header (and rewrites the file when a row brings new columns).
+- **PPO batch-size ablation** (agent only, reuses the v3 predictor): batch 1024 and 2048 at λ 0.02 and 0.04, patience
+  matched by episodes (patience × 10 × batch ≈ 410k: 2048 → 20, 1024 → 40); minibatch 1024 and 4 epochs unchanged.
+  New `rl.variant` puts a run in `lam{λ}_{variant}/` (e.g. `lam0.04_bs1024/`); `rl.setup.agent_runs` lists (λ, variant)
+  runs. The agent metrics gain `variant`, `ppo_batch`, `ppo_patience`, `episodes`.
+- **Summary** (`rl/summarize.py`): `agent_runs_{FC}_{TEST}.csv/.png` (one row per agent run: batch, patience, episodes,
+  agent minutes by component, minutes per 100k episodes, greedy val/test objective and keep, val objective vs keep-all)
+  and `agent_curves_{FC}_{TEST}.csv/.png` (PPO training curves of every run against episodes seen). Columns the
+  exporter would reject are dropped (`export_safe`). `rl_results.csv`, `timing.csv`, `loss_curves_*` get `variant`.
+- Cluster commands:
+  ```bash
+  python topk/run_sweep.py --config configs/topk_gat.yaml --tests GF --keep 1.0 --seeds 4 --overwrite
+  for bs in 1024 2048; do for lam in 0.02 0.04; do
+    python rl/train_agent.py --tests GF --set rl.sparsity_lambda=$lam rl.ppo.subjects_per_iter=$bs \
+      rl.ppo.patience=$((40960 / bs)) rl.variant=bs$bs
+  done; done
+  python rl/diagnose_removal.py --tests GF
+  python rl/summarize.py
+  ```
