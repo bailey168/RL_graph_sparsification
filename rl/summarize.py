@@ -11,6 +11,8 @@ Every finished final GNN is one run: {FC}/{TEST}/lam{λ}/final/ (λ = rl.sparsit
   edge_retention_{FC}_{TEST}_lam{λ}.png  fraction of test subjects keeping each edge, nodes ordered by network
   network_retention_{FC}_{TEST}_lam{λ}.csv  mean retention within/between networks
   edge_ranking_{FC}_{TEST}_lam{λ}.csv  edges by retention, with node/network names and mean removal step
+  loss_curves_{FC}_{TEST}.png / .csv   train/val loss per epoch of the reward predictor and of each λ's final GNN
+                                       (written whenever predictor/losses.csv exists, even before any final run)
   timing.csv                           minutes per FC × test × λ × stage × component (from each stage's timing.json),
                                        a 'total' row per stage and a pipeline/total row (the whole run's compute time;
                                        the shared predictor is counted in every λ's pipeline total)
@@ -189,6 +191,57 @@ def retention_outputs(cfg, fc_type, test, final_dir, out_dir, tag, title):
     plt.close(fig)
 
 
+def rl_loss_curves(cfg, fc_type, test, out_dir):
+    """loss_curves_{FC}_{TEST}.png/.csv: train/val loss per epoch (1-based) of the reward predictor and of every λ's
+    final GNN. Returns the long table (stage, sparsity_lambda, epoch, train_loss, val_loss, lr), or None."""
+    sources = [('predictor', np.nan, stage_dir(cfg, fc_type, test, 'predictor'))]
+    sources += [('final', lam, stage_dir(cfg, fc_type, test, 'final', lam)) for lam in lambda_runs(cfg, fc_type, test)]
+    frames = []
+    for stage, lam, d in sources:
+        path = os.path.join(d, 'losses.csv')
+        if os.path.exists(path):
+            df = pd.read_csv(path)
+            df['epoch'] = df['epoch'] + 1   # losses.csv is indexed from 0; best_epoch counts from 1
+            frames.append(df.assign(stage=stage, sparsity_lambda=lam))
+    if not frames:
+        return None
+    losses = pd.concat(frames, ignore_index=True)
+    losses = losses[['stage', 'sparsity_lambda'] + [c for c in losses.columns if c not in ('stage', 'sparsity_lambda')]]
+    losses.to_csv(os.path.join(out_dir, f'loss_curves_{fc_type}_{test}.csv'), index=False)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharey=True)
+    for ax, stage, title in ((axes[0], 'predictor', 'Reward predictor (random masks)'),
+                             (axes[1], 'final', 'Final GATv2 (agent-stopped graphs)')):
+        sub = losses[losses['stage'] == stage]
+        for i, (lam, run) in enumerate(sub.groupby('sparsity_lambda', dropna=False)):
+            label = 'predictor' if stage == 'predictor' else f'λ={lam:g}'
+            ax.plot(run['epoch'], run['val_loss'], color=f'C{i}', label=f'{label} val')
+            ax.plot(run['epoch'], run['train_loss'], '--', color=f'C{i}', alpha=0.5, label=f'{label} train')
+        ax.set_title(title)
+        ax.set_xlabel('Epoch')
+        ax.grid(alpha=0.3)
+        if len(sub):
+            ax.legend(fontsize=7)
+    axes[0].set_ylabel('MSE (scaled target)')
+    fig.suptitle(f'{fc_type} | {test}: loss per epoch')
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, f'loss_curves_{fc_type}_{test}.png'), dpi=150)
+    plt.close(fig)
+    return losses
+
+
+def predictor_check(cfg, fc_type, test):
+    """The shared reward predictor's full- vs empty-graph test R² (from predictor/metrics.json), for rl_results.csv."""
+    path = os.path.join(stage_dir(cfg, fc_type, test, 'predictor'), 'metrics.json')
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        m = json.load(f)
+    full, empty = m.get('test_r2_full_graph'), m.get('test_r2_empty_graph')
+    return {'reward_predictor_test_r2_full_graph': full, 'reward_predictor_test_r2_empty_graph': empty,
+            'reward_predictor_uses_fc': m.get('predictor_uses_fc')}
+
+
 def write_timing(cfg, out_dir):
     """summary/timing.csv for every FC × test × λ with at least one timed stage (finished or not). Returns the frame."""
     rows = [r for fc_type in cfg['fc_types'] for test in cfg['tests']
@@ -215,6 +268,12 @@ def summarize(cfg):
     rows = []
     for fc_type in cfg['fc_types']:
         for test in cfg['tests']:
+            rl_loss_curves(cfg, fc_type, test, out_dir)
+            check = predictor_check(cfg, fc_type, test)
+            if check and check['reward_predictor_uses_fc'] is False:
+                print(f"WARNING: {fc_type} {test} reward predictor barely uses FC (full-graph test R² "
+                      f"{check['reward_predictor_test_r2_full_graph']:.4f} vs empty "
+                      f"{check['reward_predictor_test_r2_empty_graph']:.4f}): the agent runs on it are not meaningful")
             runs = []
             for lam in lambda_runs(cfg, fc_type, test):
                 final_dir = stage_dir(cfg, fc_type, test, 'final', lam)
@@ -222,7 +281,7 @@ def summarize(cfg):
                 if not os.path.exists(metrics_path):
                     continue
                 with open(metrics_path) as f:
-                    row = json.load(f)
+                    row = {**json.load(f), **check}
                 runs.append(row)
                 tag = f'{fc_type}_{test}_{lambda_tag(lam)}'
                 stop_step = np.load(os.path.join(final_dir, 'stop_step_test.npy')).astype(int)
@@ -242,7 +301,7 @@ def summarize(cfg):
         return None
     df = pd.DataFrame(rows)
     df.to_csv(os.path.join(out_dir, 'rl_results.csv'), index=False)
-    cols = ['fc', 'test', 'sparsity_lambda', 'test_r2', 'predictor_test_r2', 'predictor_test_r2_full', 'test_keep_frac_mean',
+    cols = ['fc', 'test', 'sparsity_lambda', 'reward_predictor_test_r2_full_graph', 'test_r2', 'predictor_test_r2', 'predictor_test_r2_full', 'test_keep_frac_mean',
             'test_keep_frac_sd', 'pipeline_minutes_total']
     print(df[[c for c in cols if c in df]].to_string(index=False))
     print(f"Summary written to {out_dir}")

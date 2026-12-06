@@ -98,11 +98,15 @@ def test_sweep_end_to_end(tmp_path):
                            '--results', str(out / 'results.csv'), '--out-dir', str(out / 'summary')],
                           capture_output=True, text=True, cwd=ROOT)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    for f in ('test_r2_by_keep.csv', 'test_r2_vs_keep.png', 'test_r2_delta_vs_full.csv', 'test_r2_delta_vs_full.png'):
+    for f in ('test_r2_by_keep.csv', 'test_r2_vs_keep.png', 'test_r2_delta_vs_full.csv', 'test_r2_delta_vs_full.png',
+              'loss_curves.csv', 'loss_curves_FC21_GF.png', 'loss_curves_FC55_GF.png', 'collapsed_runs.csv'):
         assert (out / 'summary' / f).exists(), f
+    losses = pd.read_csv(out / 'summary' / 'loss_curves.csv')
+    assert len(losses.groupby(['fc', 'mask', 'keep_frac', 'seed'])) == 16 and losses['epoch'].min() == 1
 
     # Aggregate-only export (common/export_results.py) into {export_dir}/{basename(output_dir)}
     exported = tmp_path / 'export' / 'out'
     files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
     assert 'results.csv' in files and 'summary/test_r2_vs_keep.png' in files, files
+    assert 'summary/loss_curves.csv' in files and 'summary/collapsed_runs.csv' in files, files
     assert all(f == 'results.csv' or f.startswith('summary/') for f in files), files

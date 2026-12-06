@@ -4,6 +4,11 @@ Outputs in {paths.output_dir}/summary/:
   {metric}_by_keep.csv / {metric}_vs_keep.png               mean ± SD across seeds
   {metric}_delta_vs_full.csv / {metric}_delta_vs_full.png   per-seed difference from personal keep=1.0
                                                              (same split), mean ± SD across seeds
+  loss_curves.csv / loss_curves_{FC}_{TEST}.png             train/val loss per epoch of every run (from each
+                                                             run's losses.csv), one panel per keep level × mask
+  collapsed_runs.csv                                         runs whose val R² stayed near the demographics-only
+                                                             (keep 0.0) level: a training failure, not a sparsity
+                                                             effect (see flag_collapsed)
 For Optuna runs (topk/run_optuna.py; one seed, so no error bars), also:
   best_params_vs_keep_{TEST}.png                            best hyperparameters per keep level
   param_importance_by_keep.csv / param_importance_by_keep_{FC}_{mask}.png
@@ -123,6 +128,85 @@ def plot_panels(agg, ylabel, fig_path, zero_line=False):
     save_fig(fig, fig_path)
 
 
+LOSS_KEYS = ['fc', 'test', 'mask', 'keep_frac', 'seed']
+
+
+def collect_losses(output_dir):
+    """Long table of every run's losses.csv: fc, test, mask, keep_frac, seed, epoch (1-based), train_loss, val_loss,
+    lr. run_sweep layout {FC}/{TEST}/{mask}/keep{pp}/seed{s}/losses.csv; Optuna layout .../keep{pp}/losses.csv
+    (seed NaN). Per-epoch losses are aggregates over subjects, so the table holds no participant data."""
+    frames = []
+    for pattern in (('*', '*', '*', 'keep*', 'seed*', 'losses.csv'), ('*', '*', '*', 'keep*', 'losses.csv')):
+        for path in glob.glob(os.path.join(output_dir, *pattern)):
+            parts = os.path.relpath(path, output_dir).split(os.sep)
+            fc, test, mask, keep = parts[:4]
+            seed = int(parts[4][len('seed'):]) if len(parts) == 6 else np.nan
+            df = pd.read_csv(path)
+            df['epoch'] = df['epoch'] + 1   # losses.csv is indexed from 0; best_epoch counts from 1
+            frames.append(df.assign(fc=fc, test=test, mask=mask, keep_frac=int(keep[len('keep'):]) / 100, seed=seed))
+    if not frames:
+        return pd.DataFrame(columns=LOSS_KEYS + ['epoch', 'train_loss', 'val_loss', 'lr'])
+    out = pd.concat(frames, ignore_index=True)
+    return out[LOSS_KEYS + [c for c in out.columns if c not in LOSS_KEYS]].sort_values(LOSS_KEYS + ['epoch'])
+
+
+def plot_loss_curves(losses, out_dir):
+    """loss_curves_{FC}_{TEST}.png: one panel per (mask, keep level); val loss solid and train loss dashed per seed
+    (colour = seed); dotted line = demographics-only val loss (median over seeds of the keep 0.0 runs' best val loss)."""
+    for (fc, test), ft in losses.groupby(['fc', 'test']):
+        panels = ft[['mask', 'keep_frac']].drop_duplicates().sort_values(['mask', 'keep_frac'], ascending=[True, False])
+        demo = ft[ft['keep_frac'] == 0.0].groupby('seed', dropna=False)['val_loss'].min().median()
+        ncols = min(3, len(panels))
+        nrows = int(np.ceil(len(panels) / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5 * ncols, 3.6 * nrows), squeeze=False, sharey=True)
+        seeds = sorted(ft['seed'].dropna().unique())
+        for ax, (_, (mask, keep)) in zip(axes.flat, panels.iterrows()):
+            sub = ft[(ft['mask'] == mask) & (ft['keep_frac'] == keep)]
+            for seed, run in sub.groupby('seed', dropna=False):
+                color = f'C{seeds.index(seed) % 10}' if seed in seeds else 'C0'
+                label = f'seed {int(seed)}' if seed == seed else 'run'
+                ax.plot(run['epoch'], run['val_loss'], color=color, label=label)
+                ax.plot(run['epoch'], run['train_loss'], '--', color=color, alpha=0.5)
+            if np.isfinite(demo):
+                ax.axhline(demo, color='grey', linestyle=':', label='demographics only (keep 0)')
+            ax.set_title(f'{mask}, keep {keep * 100:.0f}%', fontsize=10)
+            ax.set_xlabel('Epoch')
+            ax.set_ylabel('MSE (scaled target)')
+            ax.grid(alpha=0.3)
+        for ax in list(axes.flat)[len(panels):]:
+            ax.set_visible(False)
+        axes.flat[0].legend(fontsize=7)
+        fig.suptitle(f'{fc} | {test}: val loss (solid) and train loss (dashed) per epoch')
+        save_fig(fig, os.path.join(out_dir, f'loss_curves_{fc}_{test}.png'))
+
+
+COLLAPSE_COLUMNS = ['fc', 'test', 'mask', 'keep_frac', 'seed', 'val_r2', 'test_r2', 'best_epoch', 'epochs_run']
+MIN_FC_GAIN = 0.01   # below this, FC adds too little over demographics to tell a collapse from seed noise (e.g. DSST)
+
+
+def flag_collapsed(df):
+    """Runs (keep > 0) whose val R² stayed near the demographics-only level: val_r2 < r2_demo + 0.5·(r2_top − r2_demo),
+    per (fc, test), with r2_demo = median val R² of the keep 0.0 runs and r2_top = the highest per-(mask, keep)
+    median val R². Skipped (with a note) when there are no keep 0.0 runs, or when FC adds less than MIN_FC_GAIN
+    (r2_top − r2_demo). Uses val, not test, so this stays a training diagnostic."""
+    flagged = []
+    for (fc, test), g in df.groupby(['fc', 'test']):
+        demo = g.loc[g['keep_frac'] <= 0, 'val_r2']
+        if demo.empty:
+            print(f"Collapse check skipped for {fc} {test}: no keep 0.0 (demographics-only) runs to compare with")
+            continue
+        r2_demo = demo.median()
+        r2_top = g.groupby(['mask', 'keep_frac'])['val_r2'].median().max()
+        if r2_top - r2_demo < MIN_FC_GAIN:
+            print(f"Collapse check skipped for {fc} {test}: FC adds only {r2_top - r2_demo:.4f} val R² over "
+                  f"demographics, too little to tell a collapse from seed noise")
+            continue
+        threshold = r2_demo + 0.5 * (r2_top - r2_demo)
+        flagged.append(g[(g['keep_frac'] > 0) & (g['val_r2'] < threshold)])
+    out = pd.concat(flagged) if flagged else df.iloc[:0]
+    return out[[c for c in COLLAPSE_COLUMNS if c in out.columns]].sort_values(['fc', 'test', 'mask', 'keep_frac'])
+
+
 STUDY_KEYS = ['fc', 'test', 'mask', 'keep_frac']
 
 
@@ -211,6 +295,18 @@ def summarize(results_path, out_dir, metric='test_r2'):
     plot_panels(agg, f'{metric} {spread}', os.path.join(out_dir, f'{metric}_vs_keep.png'))
 
     optuna_summaries(results_path, out_dir)
+
+    losses = collect_losses(os.path.dirname(os.path.abspath(results_path)))
+    if not losses.empty:
+        losses.to_csv(os.path.join(out_dir, 'loss_curves.csv'), index=False)
+        plot_loss_curves(losses, out_dir)
+    if 'val_r2' in df:
+        collapsed = flag_collapsed(df)
+        collapsed.to_csv(os.path.join(out_dir, 'collapsed_runs.csv'), index=False)
+        if len(collapsed):
+            print(f"\nWARNING: {len(collapsed)} run(s) stayed near the demographics-only R² (training collapse, "
+                  f"not a sparsity effect):")
+            print(collapsed.to_string(index=False))
 
     delta = paired_delta(df, metric)
     if delta.empty:

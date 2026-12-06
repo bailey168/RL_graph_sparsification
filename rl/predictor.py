@@ -10,7 +10,9 @@ study with the inherited Optuna setup (topk_gat_optuna.yaml: search space, trial
 Output in {output_dir}/{FC}/{TEST}/predictor/: config.yaml, model.pt, losses.csv, test_predictions.csv,
 best_trial.json, r2_by_level.csv/.png (test R² per keep level on random masks and on personal top-|FC| masks, the
 top-K rule: a reference curve under the same frozen predictor the agent optimises), timing.json (minutes per component,
-accumulated across resumes), metrics.json (written last; includes time_*_min).
+accumulated across resumes), metrics.json (written last; includes time_*_min and predictor_uses_fc: full-graph test
+R² beats the empty graph by at least MIN_FC_GAIN; if not, the predictor collapsed to demographics only and every
+reward it gives the agent is noise, so do not train an agent on it).
 Optuna mode also writes study.db, trials.csv, best_params.json and plots/.
 
 Example:
@@ -41,6 +43,7 @@ from rl.timing import TIMING_FILE, StageTimer
 from topk.run_sweep import free_memory, write_json
 
 STUDY_FILES = ('study.db', 'metrics.json', 'best_trial.json', TIMING_FILE)
+MIN_FC_GAIN = 0.01   # test R² the full graph must add over the empty graph (random-mask levels) for a usable predictor
 
 
 def clear_stage(out_dir, files):
@@ -112,6 +115,11 @@ def run_predictor(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
 
     saved = res['saved']
     random = by_level[by_level['mask'] == 'random']
+    fc_gain = float(random['r2'].iloc[0] - random['r2'].iloc[-1])
+    if fc_gain < MIN_FC_GAIN:
+        print(f"  WARNING: reward predictor barely uses FC: full-graph test R² {random['r2'].iloc[0]:.4f} vs empty "
+              f"graph {random['r2'].iloc[-1]:.4f}. It likely collapsed to demographics only (see losses.csv); "
+              f"an agent trained on it gets no edge signal.")
     row = {'fc': fc_type, 'test': test, 'stage': 'predictor', 'n_train': len(sets['train']),
            'n_val': len(sets['val']), 'n_test': len(sets['test']), 'best_trial': res['best_trial'],
            'best_val_loss': res['best_val_loss'], 'best_epoch': saved['best_epoch'], 'epochs_run': saved['epochs_run'],
@@ -119,6 +127,7 @@ def run_predictor(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
            'n_failed': res['states']['failed'], 'study_minutes': res['study_minutes'],
            **{k: saved[k] for k in saved if k.split('_')[0] in ('train', 'val', 'test')},
            'test_r2_full_graph': float(random['r2'].iloc[0]), 'test_r2_empty_graph': float(random['r2'].iloc[-1]),
+           'predictor_uses_fc': fc_gain >= MIN_FC_GAIN,
            **res['best_values'], **timer.flat()}
     write_json(os.path.join(out_dir, 'metrics.json'), row)   # written last: marks the stage as complete
     return row

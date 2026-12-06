@@ -45,6 +45,7 @@ def test_rl_pipeline_end_to_end(tmp_path):
     assert not (base / 'predictor' / 'study.db').exists()   # fixed architecture: no Optuna study
     pred_metrics = json.loads((base / 'predictor' / 'metrics.json').read_text())
     assert pred_metrics['best_trial'] is None
+    assert isinstance(pred_metrics['predictor_uses_fc'], bool)
     assert {'time_load_data_min', 'time_gnn_training_min', 'time_eval_by_level_min'} <= set(pred_metrics)
     by_level = pd.read_csv(base / 'predictor' / 'r2_by_level.csv')
     for mask_type in ('random', 'topk'):
@@ -127,6 +128,12 @@ def test_rl_pipeline_end_to_end(tmp_path):
                   'edge_ranking_{}.csv'):
             assert (summary / f.format(f'FC21_GF_{tag}')).exists(), f.format(tag)
     assert len(pd.read_csv(summary / 'edge_ranking_FC21_GF_lam0.02.csv')) == 210
+    assert (summary / 'loss_curves_FC21_GF.png').exists()
+    losses = pd.read_csv(summary / 'loss_curves_FC21_GF.csv')
+    assert sorted(losses.loc[losses['stage'] == 'final', 'sparsity_lambda'].unique()) == [0.0, 0.02]
+    assert (losses['stage'] == 'predictor').sum() == 2   # --max-epochs 2
+    rl_results = pd.read_csv(summary / 'rl_results.csv')
+    assert {'reward_predictor_test_r2_full_graph', 'reward_predictor_uses_fc'} <= set(rl_results.columns)
     timing_csv = pd.read_csv(summary / 'timing.csv')
     pipe = timing_csv[(timing_csv['stage'] == 'pipeline') & (timing_csv['component'] == 'total')]
     assert sorted(pipe['sparsity_lambda']) == [0.0, 0.02]
@@ -137,6 +144,7 @@ def test_rl_pipeline_end_to_end(tmp_path):
     exported = tmp_path / 'export' / 'out'
     files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
     assert 'results.csv' in files and 'summary/rl_results.csv' in files, files
+    assert 'summary/loss_curves_FC21_GF.csv' in files and 'summary/loss_curves_FC21_GF.png' in files, files
     assert all(f == 'results.csv' or f.startswith('summary/') for f in files), files
     assert not any(f.endswith(('.npy', '.pt', '.pkl', '.db', '.txt')) for f in files), files
     for f in files:

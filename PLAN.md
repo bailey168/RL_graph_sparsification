@@ -329,10 +329,45 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] Timing of the whole run and of each component (2026-11-23, see below). 77 fast tests pass
 - [x] Cluster smoke test and first full run, FC55 × {GF, DSST}, λ = 0, lr 0.005 (2026-11-24). Results in `code_outputs/rl_ppo/`. GF agent STOPs at step 0 (see 2026-12-05)
 - [x] Sparsity term, λ dirs, val-objective checkpoint, STOP-collapse logging, top-|FC| predictor diagnostic, GATv2 lr 0.001, aggregate-only repo export + participant-data rule (2026-12-05). 99 fast tests pass (the two older failures now pass too), plus `pytest -m slow`
-- [ ] lr check on the cluster: `python topk/run_sweep.py --config configs/topk_gat.yaml --tests GF --keep 1.0 --seeds 1 3 4` should give R² ≈ 0.095 (no collapse). If not, stop and discuss
-- [ ] Full GF top-K GAT sweep at lr 0.001 (6 levels × seeds 0–4) → `topk_gat_lr1e-3`
-- [ ] RL smoke test with λ = 0.02 (`--max-subjects 2000`): keep < 1, `p_stop_t0` logged, outputs in `lam0.02/`, GPU memory OK and seconds per iteration (`log.csv`) with 4,096 subjects per iteration
-- [ ] RL v2: predictor once, then agent + final for λ ∈ {0.005, 0.01, 0.02, 0.04}, then compare the RL curve with top-K in `rl_vs_topk_FC55_GF.png`
+- [x] lr check (2026-12-06): **partial**. At lr 0.001, seeds 1 and 3 recovered, seed 4 still collapsed (see "Results and diagnosis (2026-12-06)")
+- [x] RL v2 λ = 0.005, 0.01 (2026-12-06): **invalid**, because the reward predictor collapsed to demographics only. λ 0.02/0.04 should be stopped
+- [x] Loss-curve plots + collapse flag in the top-K and RL summaries, and a predictor sanity check (2026-12-06). 114 fast tests pass
+- [ ] Diagnose: rerun the summaries (no training) on topk_gat, topk_gat_lr1e-3, rl_ppo, rl_ppo_v2; read the loss curves of healthy vs collapsed runs
+- [ ] Pick the fix (plateau → min epochs + longer patience; bad start → restarts / lr / architecture), then redo: GF top-K sweep, RL predictor, the λ sweep
+- [ ] Compare the RL curve with top-K in `rl_vs_topk_FC55_GF.png`
+
+## Results and diagnosis (2026-12-06)
+**Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
+| seed | test R² lr 0.005 | test R² lr 0.001 | best epoch / epochs run (lr 0.001) |
+|---|---|---|---|
+| 1 | 0.030 | 0.098 | 172 / 187 |
+| 3 | 0.023 | 0.087 | 178 / 193 |
+| 4 | 0.031 | **0.028** (still collapsed) | 51 / 66 |
+lr 0.001 is not a reliable fix. Healthy runs now need ~175 of the 200 epochs, where the cosine lr is near 0 (at lr 0.005 they needed ~70).
+
+**RL v2 (λ = 0.005, 0.01) is invalid.**
+- The shared reward predictor (lr 0.001) collapsed: full-graph test R² 0.023 vs 0.084 in v1, and it trained 3.6 vs 17 min.
+- A predictor that ignores FC doesn't care which edges are kept, so the agent pruned for the bonus (test keep 11% / 13%), and val MSE barely moved (0.956 vs 0.958 full).
+- The final GNNs sit at demographics-only R² (0.026 / 0.030). The λ = 0.005 final GNN also collapsed (best epoch 9).
+- The agent stage took 95 / 174 min per λ (4096 batch; the objective kept improving by pruning, so early stopping never triggered).
+- The sparsity term itself worked: no STOP at step 0, and per-subject keep SD 0.11.
+
+**Two possible causes** of the collapse, which affects top-K and both RL GNNs:
+- (a) Plateau: the model learns demographics first, and patience 15 stops it before FC kicks in.
+- (b) Unstable start: some initializations never use FC (old seed 3 at lr 0.005 had its best epoch at 9, still in warmup).
+They need different fixes. **User decision: diagnose first with loss curves.**
+
+**Diagnostics added (summaries only, no training).**
+- `topk/summarize.py`:
+  - `collect_losses`: every run's `losses.csv` → `summary/loss_curves.csv` (fc, test, mask, keep_frac, seed, 1-based epoch, train/val loss, lr).
+  - `plot_loss_curves` → `loss_curves_{FC}_{TEST}.png`: a panel per mask × keep, val solid and train dashed per seed, dotted line at the demographics-only val loss.
+  - `flag_collapsed` → `collapsed_runs.csv` + warning. A keep > 0 run is flagged if val R² < r2_demo + 0.5·(r2_top − r2_demo). Skipped without keep 0.0 runs, or when FC adds < 0.01 val R² (DSST: 0.008, too close to seed noise). On the lr 0.005 results it flags exactly GF keep 1.0 seeds 1/3/4.
+- `rl/summarize.py`:
+  - `rl_loss_curves` → `loss_curves_{FC}_{TEST}.png/.csv` (predictor + each λ's final GNN; written even without final runs).
+  - `rl_results.csv` gains the reward predictor's full/empty-graph R² and `reward_predictor_uses_fc`. The summary warns if the predictor barely uses FC.
+- `rl/predictor.py` warns at the end, and stores `predictor_uses_fc` in metrics.json, when full − empty test R² < 0.01.
+- All new files are aggregates, exported by `common/export_results.py`.
+- Note: train loss is measured in train mode (dropout on), so it sits above val loss. Compare shapes, not levels.
 
 ## Change (2026-12-05): sparsity term, lr 0.001, GF only, aggregate-only repo export (user decisions)
 **Why.** First full run (2026-11-24), FC55 × GF: the agent learned to STOP at step 0 (test keep 0.9998, mean stop step 0.004; 2 of 9,794 test subjects pruned to 0 edges). Final GNN test R² 0.0950 is effectively the full-graph model. Diagnosis:
