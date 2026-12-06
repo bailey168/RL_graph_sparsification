@@ -47,7 +47,7 @@ def prune_all(cfg, data, predictor, policy, out_dir):
     masks, metrics = {}, {}
     for name in SPLITS:
         subjects = data.sets[name]
-        res = run_greedy(policy, env, subjects, cfg['rl']['ppo']['eval_batch_size'])
+        res = run_greedy(policy, env, subjects, cfg['rl']['ppo']['eval_batch_size'], cfg['rl'].get('greedy_stop', 'threshold'))
         np.save(os.path.join(out_dir, f'stopped_masks_{name}.npy'), res['mask'].numpy())
         np.save(os.path.join(out_dir, f'removal_step_{name}.npy'), res['removal_step'].numpy())
         np.save(os.path.join(out_dir, f'stop_step_{name}.npy'), res['stop_step'].numpy().astype(np.int8))

@@ -15,6 +15,8 @@ paths:
   # Kept for the record: .../rl_ppo (no sparsity term) and .../rl_ppo_v2 (lr 0.001; the reward predictor collapsed to
   # demographics only, so its λ runs are invalid).
   output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v3
+  predictor_dir: null     # null = {output_dir}. Else the stage-1 predictor lives in {predictor_dir}/{FC}/{TEST}/predictor
+                          # (rl/sweep.py shares one predictor between variants that differ only after stage 1)
   topk_results:           # comparison curve (read only); rl/summarize.py uses the entry matching rl.gnn_tuning
     fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gat_v2/results.csv   # same training setup as the RL GNNs
     optuna: /scratch/bng/cartbind/data/RL_outputs/topk_gat_optuna/results.csv
@@ -61,6 +63,11 @@ rl:
                           # decrease, so an episode earns λ·(1 − keep). λ ≈ the scaled MSE (≈ R²) the agent may give
                           # up to remove every edge. 0 = prediction-only reward (the first run). Planned sweep:
                           # --set rl.sparsity_lambda=0.005 | 0.01 | 0.02 | 0.04; agent/final outputs go to lam{λ}/.
+  greedy_stop: threshold  # threshold | median (PLAN.md RL variant sweep). threshold: STOP iff p_stop >= 0.5 at one step (gave
+                          # only 0% / 100% kept graphs in the first run). median: STOP at the median of the policy's
+                          # stopping-time distribution. Tried as a variant in rl/sweep.py
+  fixed_keep: null        # null = the agent learns when to STOP. A level such as 0.8 = no STOP action: every subject
+                          # keeps exactly that fraction; only WHICH edges is learned (compare with top-K at that level)
   gnn_tuning: fixed       # fixed | optuna: GATv2 for the reward predictor and the final GNN. fixed = one run with the
                           # model / training blocks below (no Optuna); optuna = one study per stage (optuna: block)
 
@@ -72,6 +79,8 @@ rl:
     gnn_num_layers: 2
     mlp_hidden: 64        # edge-scoring, STOP and value MLPs
     init_stop_prob: 0.05  # initial per-step STOP probability (keeps early rollouts exploring deep sparsity)
+    action_sizes: [1]     # 5% chunks one removal step may take. [1] = always 5%; [1, 2, 4] = the agent also chooses
+                          # 5%, 10% or 20% per step (still on the 5% keep levels). Not with fixed_keep
 
   ppo:
     iterations: 1000          # max PPO iterations (rollout + update)

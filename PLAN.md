@@ -503,3 +503,44 @@ pytest tests && pytest -m slow                                                  
 | Not now | Collapse-retry safety net (check `collapsed_runs.csv` after the reruns first); Optuna (each trial has the same early-stopping rule and collapses are partly random, so it would select for lucky escapes; fair once training is reliable); masked-FC-row node features (would let FC enter directly; a later architecture option) |
 
 **Outputs.** `RL_outputs/topk_gat_v2` and `RL_outputs/rl_ppo_v3` (`paths.topk_results.fixed` points at topk_gat_v2). `topk_gat`, `topk_gat_lr1e-3`, `rl_ppo` and `rl_ppo_v2` are kept as they are. Tests: new `tests/test_utils.py` (min_epochs delays the stop, keeps the best state, and a minimum below the escape epoch doesn't help).
+
+## Change (2026-12-06): RL variant sweep
+**Why.** The RL pipeline has many untested choices: PPO hyperparameters, training pipeline, episode structure, action. The sweep tests the main variants of v3 (GF only) in one cluster batch, so the report has an ablation table of what each part contributes, and whether any variant beats top-K at the same number of edges. Every variant starts the RL from scratch (top-K stays a clean baseline).
+
+**New switches** in `configs/rl.yaml`, all off by default. With all off, rollouts, PPO updates and greedy runs are bit-identical to 3249c8a.
+
+| Key | Default | On | Why |
+|---|---|---|---|
+| `rl.greedy_stop` | `threshold` | `median`: STOP once P(stopped by t) = 1 − Π(1 − p_s) ≥ 0.5 along the greedy path | Threshold gave only 0% / 100% graphs (first run, GF test: 2 at 0%, 9,792 at 100%; `r2_by_keep_FC55_GF.csv`) |
+| `rl.fixed_keep` | `null` | e.g. `0.8`: no STOP action; everyone keeps 80%, the agent only picks which edges | Control: edge choice alone vs top-K at the same level |
+| `rl.policy.action_sizes` | `[1]` | e.g. `[1, 2, 4]`: the agent also picks 5%, 10% or 20% per step (categorical size head; log π adds log p(size); steps stay on the 5% keep levels) | Tests a step size chosen by the agent. Not with `fixed_keep` |
+| `paths.predictor_dir` | `null` | set by the sweep: shared stage-1 folder | Variants with the same stage-1 settings share one predictor |
+
+**Runner.** `rl/sweep.py` + `configs/rl_variants.yaml` (the switchboard). One run = (variant, seed, λ) → `{root}/{variant}/seed{s}/`, the usual rl/ layout.
+- `groups:` turn each set of tests on/off; `enabled: off` skips one variant; `base` always runs.
+- λ: default `lambdas: [0.02]` (one value for now, to keep the sweep short; the full grid {0.005, 0.01, 0.02, 0.04} is one line); a variant may list its own `lambdas`; `run --variant V --lam L` runs one by hand.
+- Quick-run overrides: `--groups`, `--only`, `--lambdas` (pass the same ones to every command: run indices depend on what is on).
+- `list` and `summary` show each shared predictor's `predictor_uses_fc` check; the summary warns if a predictor barely uses FC (its runs are invalid).
+- `summary` writes `sweep_summary.csv` sorted by **val R² − top-K val R² at the same mean keep** (same split seed, interpolated), with test R², keep mean/SD, the fraction of subjects at 0% / 100%, top-K at 100%. Only these aggregate tables are exported (`code_outputs/rl_sweep/`, via `common/export_results.py`); runs never export.
+
+**Variants** (19 on by default; 19 runs at λ = 0.02, 4 shared predictors; 70 runs with the full λ grid).
+
+| Group | Variants |
+|---|---|
+| — | `base` (v3) |
+| `ppo` | γ 0.9 → 0.5 / 0.99; entropy 0.01 → 0.03 / 0.001; lr 3e-4 → 1e-4; `init_stop_prob` 0.05 → 0.2; clip 0.2 → 0.1; GAE λ 0.95 → 1.0; epochs 4 → 8; patience 10 → 20; policy 32/64/2 → 64/128/3 (hidden / MLP / layers) |
+| `pipeline` | `agent_frac` 0.5 → 0.3 |
+| `structure` | median STOP; 20 → 10 / 40 steps; fixed keep 0.8 / 0.6 (λ = 0 only) |
+| `action` | action sizes [1] → [1, 2, 4] (5%, 10% or 20% per step) |
+
+**Run** after `topk_gat_v2`, and only on predictors that pass `predictor_uses_fc`:
+```bash
+python rl/sweep.py list                                     # what is on, runs, predictors (+ FC check once trained)
+python rl/sweep.py predictors --index $SLURM_ARRAY_TASK_ID  # array 0-3, first
+python rl/sweep.py run --index $SLURM_ARRAY_TASK_ID         # array 0-18 (λ = 0.02)
+python rl/sweep.py summary
+```
+- Cost: the v2 agent stage took 90–174 min per λ (`code_outputs/rl_ppo_v2/summary/timing.csv`); v3's predictor and final GNN train longer (min 80 epochs). Fewer runs: switch groups or variants off.
+- Then rerun the best 3 with seeds 1–4 (top-K seed SD at GF keep 80%: test 0.003, val 0.005, `code_outputs/topk_gat/results.csv`) before comparing on test. A 0% / 100% keep split is a top-K endpoint, not personalisation (`test_frac_keep0/100`).
+
+**Tests.** `tests/test_rl_sweep.py`: median vs threshold STOP on a constant p_stop; fixed keep (forced STOP, log-prob 0); action sizes (counts land on levels, act/evaluate log-probs match, rollout + PPO update + greedy run); env multi-chunk steps and bonus; the sweep file's group / enabled / lambdas / overrides; a 6-run smoke sweep on the synthetic CSV (shared predictors, a switched-off variant never runs, FC check shown, same-keep top-K comparison, aggregate-only export). Bit-identity of the defaults checked against 3249c8a.

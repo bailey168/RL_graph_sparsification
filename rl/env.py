@@ -11,6 +11,10 @@ sparsity_lambda is the error the agent may give up to remove every edge (0 = pre
 
 Rows leave only by stopping or reaching the end, so every active row has taken the same number of steps t, and they
 all remove the same number of edges next (schedule[t] - schedule[t+1]).
+
+Opt-in variant (default = the original env; PLAN.md "Change (2026-12-06): RL variant sweep"): with
+rl.policy.action_sizes, e.g. [1, 2, 4], the agent may remove several 5% chunks at once (rl/policy.py), so rows reach
+different schedule levels. env.level (B,) is each row's level, read from its kept-edge count (= t by default).
 """
 import torch
 
@@ -41,6 +45,11 @@ class PruningEnv:
         self.pred = self._predict(subjects, self.mask)
         self.err = (self.pred - subjects.y) ** 2
         self.pred0, self.err0 = self.pred.clone(), self.err.clone()
+        self.level = torch.zeros(B, dtype=torch.long, device=device)   # schedule level (= removal steps of 5%)
+        self._sched = torch.tensor(self.schedule, device=device)
+        S = self.schedule   # _bonus[a, b] = λ·(edges removed going from level a to b)/E, as sparsity_bonus
+        self._bonus = torch.tensor([[self.sparsity_lambda * (S[a] - S[b]) / self.data.num_edges for b in range(len(S))]
+                                    for a in range(len(S))], dtype=self.err.dtype, device=device)
         self.stop_step = torch.full((B,), self.n_steps, dtype=torch.long, device=device)   # removal steps taken
         self.removal_step = torch.full((B, E), -1, dtype=torch.int8, device=device)       # step an edge was removed
         return self
@@ -53,7 +62,8 @@ class PruningEnv:
     def step(self, stop, remove):
         """Apply one action per row. stop: (B,) bool; remove: (B, E) bool edges to drop (used where not stopping).
 
-        Done rows are ignored. Returns (reward (B,), done (B,) after the step).
+        Done rows are ignored. Returns (reward (B,), done (B,) after the step). A row's new level is read from its
+        kept-edge count, so `remove` may drop several chunks at once (rl.policy.action_sizes) as long as it lands on a level.
         """
         if self.t >= self.n_steps:
             raise RuntimeError("All episodes are finished")
@@ -66,17 +76,21 @@ class PruningEnv:
             rows = prune.nonzero(as_tuple=True)[0]
             drop = remove & prune.unsqueeze(1)
             self.mask &= ~drop
-            self.removal_step[drop] = self.t
+            self.removal_step[drop] = self.level.unsqueeze(1).expand_as(drop)[drop].to(torch.int8)
+            old_level = self.level[rows]
+            kept = self.mask[rows].sum(1)
+            new_level = (self._sched > kept.unsqueeze(1)).sum(1)   # schedule is strictly decreasing
+            if not (self._sched[new_level] == kept).all():
+                raise ValueError("A removal must land on a schedule level (whole 5% chunks)")
+            self.level[rows] = new_level
             pred = self._predict(self.subjects.subset(rows), self.mask[rows])
             err = (pred - self.subjects.y[rows]) ** 2
-            reward[rows] = self.err[rows] - err + self.sparsity_bonus
+            reward[rows] = self.err[rows] - err + self._bonus[old_level, new_level]
             self.err[rows], self.pred[rows] = err, pred
 
-        self.stop_step[stopping] = self.t
+        self.stop_step[stopping] = self.level[stopping]
         self.t += 1
-        self.done |= stopping
-        if self.t == self.n_steps:   # 0 edges left
-            self.done |= prune
+        self.done |= stopping | (prune & (self.level >= self.n_steps))   # 0 edges left
         return reward, self.done.clone()
 
     @property

@@ -1,0 +1,58 @@
+# RL variant sweep for rl/sweep.py (PLAN.md "Change (2026-12-06): RL variant sweep").
+# - groups: turn each set of tests on / off. `base` (no group) always runs: it is the reference.
+# - enabled: off on a variant skips just that variant.
+# - lambdas: the default λ list (rl.sparsity_lambda); a variant may list its own `lambdas`.
+# Quick-run overrides: --groups / --only / --lambdas (pass the same ones to list, predictors, run and summary).
+# Check with `python rl/sweep.py list` before submitting.
+#
+# Every variant = configs/rl.yaml + its own overrides (KEY=VALUE, as --set), run for each seed and λ, into
+# {root}/{variant}/seed{seed}/. Variants with the same stage-1 settings share one reward predictor.
+config: configs/rl.yaml
+root: /scratch/bng/cartbind/data/RL_outputs/rl_sweep
+seeds: [0]
+lambdas: [0.02]   # one λ for now (19 runs); the full v3 list is [0.005, 0.01, 0.02, 0.04] (70 runs)
+
+common: []        # overrides added to every variant
+
+groups:
+  ppo: on          # share the base predictor (stage 2 only)
+  pipeline: on     # own predictor
+  structure: on    # steps_10 / steps_40 have their own predictor
+  action: on
+
+variants:
+  base: []                                                      # configs/rl.yaml as it is
+
+  # --- ppo (v3 value -> tested value) ---
+  gamma_0.5:      {group: ppo, set: [rl.ppo.gamma=0.5]}           # 0.9 -> 0.5
+  gamma_0.99:     {group: ppo, set: [rl.ppo.gamma=0.99]}          # 0.9 -> 0.99
+  entropy_0.03:   {group: ppo, set: [rl.ppo.entropy_coef=0.03]}   # 0.01 -> 0.03
+  entropy_0.001:  {group: ppo, set: [rl.ppo.entropy_coef=0.001]}  # 0.01 -> 0.001
+  lr_1e-4:        {group: ppo, set: [rl.ppo.lr=1.0e-4]}           # 3e-4 -> 1e-4
+  init_stop_0.2:  {group: ppo, set: [rl.policy.init_stop_prob=0.2]}   # 0.05 -> 0.2
+  clip_0.1:       {group: ppo, set: [rl.ppo.clip=0.1]}            # 0.2 -> 0.1
+  gae_lambda_1.0: {group: ppo, set: [rl.ppo.gae_lambda=1.0]}      # 0.95 -> 1.0
+  ppo_epochs_8:   {group: ppo, set: [rl.ppo.epochs=8]}            # 4 -> 8
+  patience_20:    {group: ppo, set: [rl.ppo.patience=20]}         # 10 -> 20
+  policy_big:     {group: ppo, set: [rl.policy.hidden_channels=64, rl.policy.mlp_hidden=128, rl.policy.gnn_num_layers=3]}   # 32/64/2 -> 64/128/3
+
+  # --- pipeline ---
+  agent_frac_0.3: {group: pipeline, set: [rl.agent_frac=0.3]}     # 0.5 -> 0.3
+
+  # --- structure ---
+  stop_median:    {group: structure, set: [rl.greedy_stop=median]}   # threshold -> median. The threshold rule gave
+                                                                     # only 0% / 100% graphs (code_outputs/rl_ppo/
+                                                                     # summary/r2_by_keep_FC55_GF.csv)
+  steps_10:       {group: structure, set: [rl.n_steps=10]}        # 20 -> 10 (10% per step)
+  steps_40:       {group: structure, set: [rl.n_steps=40]}        # 20 -> 40 (2.5% per step)
+  fixed_keep_0.8:                                                 # no STOP: everyone keeps 80%, the agent picks
+    group: structure                                              # which edges. λ only adds a constant then
+    set: [rl.fixed_keep=0.8]
+    lambdas: [0.0]
+  fixed_keep_0.6:                                                 # the same at 60%
+    group: structure
+    set: [rl.fixed_keep=0.6]
+    lambdas: [0.0]
+
+  # --- action ---
+  action_sizes_124: {group: action, set: ['rl.policy.action_sizes=[1, 2, 4]']}   # 5% -> the agent picks 5, 10 or 20%

@@ -76,8 +76,12 @@ def lambda_tag(value):
 
 
 def stage_dir(cfg, fc_type, test, stage=None, lam=None):
-    """{output_dir}/{FC}/{TEST}[/predictor | /lam{λ}/agent | /lam{λ}/final]; λ defaults to rl.sparsity_lambda."""
-    path = os.path.join(cfg['paths']['output_dir'], fc_type, test)
+    """{output_dir}/{FC}/{TEST}[/predictor | /lam{λ}/agent | /lam{λ}/final]; λ defaults to rl.sparsity_lambda.
+    paths.predictor_dir, if set, replaces output_dir for the predictor stage only (shared stage 1 across variants)."""
+    root = cfg['paths']['output_dir']
+    if stage == 'predictor' and cfg['paths'].get('predictor_dir'):
+        root = cfg['paths']['predictor_dir']   # set by rl/sweep.py: one predictor shared by several variants
+    path = os.path.join(root, fc_type, test)
     if stage is None:
         return path
     if stage in LAMBDA_STAGES:

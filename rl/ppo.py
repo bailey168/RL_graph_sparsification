@@ -43,13 +43,19 @@ def compute_gae(rewards, values, active, ended, gamma=1.0, lam=0.95):
     return adv, (adv + values) * active
 
 
+def drop_mask(order, n, num_edges):
+    """(n, E) bool mask of the edges in `order` (B, M); -1 entries (padding) are ignored."""
+    mask = torch.zeros(n, num_edges + 1, dtype=torch.bool, device=order.device)
+    return mask.scatter_(1, order.masked_fill(order < 0, num_edges), True)[:, :num_edges]
+
+
 def collect_rollout(policy, env, subjects, generator, gamma=1.0, lam=0.95):
     """Run one stochastic episode per subject and return the flattened transitions with advantages."""
     env.reset(subjects)
     B, E = len(subjects), env.data.num_edges
     device = subjects.y.device
     K = env.n_steps
-    max_m = max(env.schedule[k] - env.schedule[k + 1] for k in range(K))
+    max_m = getattr(policy, 'max_removal', None) or max(env.schedule[k] - env.schedule[k + 1] for k in range(K))
     R = torch.zeros(K, B, device=device)
     V = torch.zeros(K, B, device=device)
     A = torch.zeros(K, B, dtype=torch.bool, device=device)
@@ -64,17 +70,18 @@ def collect_rollout(policy, env, subjects, generator, gamma=1.0, lam=0.95):
             break
         m = env.n_remove
         mask_before = env.mask[rows].clone()
-        stop, order, logp, value = policy.act(subjects.edge_vals[rows], mask_before, k, subjects.demo[rows], m,
+        level = env.level[rows].clone()   # = k unless rl.policy.action_sizes lets rows skip levels
+        stop, order, logp, value = policy.act(subjects.edge_vals[rows], mask_before, level, subjects.demo[rows], m,
                                               generator=generator)
         stop_all = torch.zeros(B, dtype=torch.bool, device=device)
         stop_all[rows] = stop
         remove = torch.zeros(B, E, dtype=torch.bool, device=device)
-        remove[rows] = torch.zeros(len(rows), E, dtype=torch.bool, device=device).scatter_(1, order, True)
+        remove[rows] = drop_mask(order, len(rows), E)
         reward, done = env.step(stop_all, remove)
         R[k, rows], V[k, rows], A[k, rows], D[k, rows] = reward[rows], value, True, done[rows]
         padded = torch.full((len(rows), max_m), -1, dtype=torch.long, device=device)
-        padded[:, :m] = order
-        steps.append((rows, mask_before, torch.full_like(rows, k), stop, padded, logp, value))
+        padded[:, :order.shape[1]] = order
+        steps.append((rows, mask_before, level, stop, padded, logp, value))
 
     adv, ret = compute_gae(R, V, A, D, gamma, lam)
     cat = lambda i: torch.cat([s[i] for s in steps])
@@ -137,9 +144,10 @@ def ppo_update(policy, optimizer, rollout, subjects, ppo_cfg, generator=None):
 
 
 @torch.no_grad()
-def run_greedy(policy, env, subjects, batch_size=2048):
+def run_greedy(policy, env, subjects, batch_size=2048, stop_rule='threshold'):
     """Greedy episodes for every subject. Returns CPU tensors: final mask (n, E), removal_step (n, E) int8 (-1 = kept),
-    stop_step (n,), pred0/pred (scaled predictions on the full and the stopped graph), err0/err."""
+    stop_step (n,), pred0/pred (scaled predictions on the full and the stopped graph), err0/err.
+    stop_rule: see ActorCritic.greedy_action ('median' of the stopping-time distribution, or the old 'threshold')."""
     policy.eval()
     keys = ('mask', 'removal_step', 'stop_step', 'pred0', 'pred', 'err0', 'err')
     out = {k: [] for k in keys}
@@ -147,16 +155,17 @@ def run_greedy(policy, env, subjects, batch_size=2048):
         sub = subjects.subset(torch.arange(start, min(start + batch_size, len(subjects)), device=subjects.y.device))
         env.reset(sub)
         B, E = len(sub), env.data.num_edges
+        log_surv = torch.zeros(B, device=sub.y.device)
         for k in range(env.n_steps):
             rows = (~env.done).nonzero(as_tuple=True)[0]
             if rows.numel() == 0:
                 break
-            stop, order, _, _ = policy.act(sub.edge_vals[rows], env.mask[rows], k, sub.demo[rows], env.n_remove,
-                                           greedy=True, with_value=False)
+            stop, order, log_surv[rows] = policy.greedy_action(sub.edge_vals[rows], env.mask[rows], env.level[rows],
+                                                               sub.demo[rows], env.n_remove, log_surv[rows], stop_rule)
             stop_all = torch.zeros(B, dtype=torch.bool, device=sub.y.device)
             stop_all[rows] = stop
             remove = torch.zeros(B, E, dtype=torch.bool, device=sub.y.device)
-            remove[rows] = torch.zeros(len(rows), E, dtype=torch.bool, device=sub.y.device).scatter_(1, order, True)
+            remove[rows] = drop_mask(order, len(rows), E)
             env.step(stop_all, remove)
         for k in keys:
             out[k].append(getattr(env, k).cpu())

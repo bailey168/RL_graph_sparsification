@@ -46,9 +46,21 @@ from topk.run_sweep import append_row, free_memory, write_json
 AGENT_FILES = ('metrics.json', 'best.pt', 'last.pt', 'log.csv', 'evals.csv', TIMING_FILE)
 
 
+def fixed_stop_step(rl_cfg):
+    """rl.fixed_keep (null = the agent learns when to STOP) as the number of removal steps: keep = 1 - s / n_steps."""
+    keep = rl_cfg.get('fixed_keep')
+    if keep is None:
+        return None
+    n = rl_cfg['n_steps']
+    s = round((1 - keep) * n)
+    if abs((1 - keep) * n - s) > 1e-6 or not 0 < s < n:
+        raise ValueError(f"rl.fixed_keep={keep} must be a schedule level strictly between 0 and 1 (multiple of 1/{n})")
+    return s
+
+
 def build_policy(cfg, data, device):
-    return ActorCritic(cfg['rl']['policy'], data.num_nodes, data.demo_dim, data.edge_list,
-                       cfg['rl']['n_steps']).to(device)
+    return ActorCritic(cfg['rl']['policy'], data.num_nodes, data.demo_dim, data.edge_list, cfg['rl']['n_steps'],
+                       fixed_stop_step=fixed_stop_step(cfg['rl'])).to(device)
 
 
 def load_agent(cfg, data, agent_dir, device):
@@ -158,6 +170,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
 
     start = time.time()
     batch_size = ppo_cfg['eval_batch_size']
+    stop_rule = rl_cfg.get('greedy_stop', 'threshold')
     pending = {'ppo_rollout': 0.0, 'ppo_update': 0.0}   # added to the timer at each checkpoint, in step with last.pt
     for it in range(state['iteration'] + 1, iterations + 1):
         timer.sync()
@@ -176,9 +189,9 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                               'rollout_seconds': t1 - t0, 'update_seconds': t2 - t1})
 
         if it % ppo_cfg['eval_every'] == 0 or it == iterations:
-            val = greedy_metrics(run_greedy(policy, env, val_set, batch_size), val_set, y_pre, data.num_edges, 'val_',
+            val = greedy_metrics(run_greedy(policy, env, val_set, batch_size, stop_rule), val_set, y_pre, data.num_edges, 'val_',
                                  lam)
-            tr = greedy_metrics(run_greedy(policy, env, train_check, batch_size), train_check, y_pre, data.num_edges,
+            tr = greedy_metrics(run_greedy(policy, env, train_check, batch_size, stop_rule), train_check, y_pre, data.num_edges,
                                 'train_', lam)
             improved = val['val_objective'] < state['best_val_objective']
             if improved:
@@ -209,7 +222,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
         policy = load_agent(cfg, data, agent_dir, device)
         metrics = {}
         for name in ('val', 'test'):
-            metrics.update(greedy_metrics(run_greedy(policy, env, data.sets[name], batch_size), data.sets[name],
+            metrics.update(greedy_metrics(run_greedy(policy, env, data.sets[name], batch_size, stop_rule), data.sets[name],
                                           y_pre, data.num_edges, f'{name}_', lam))
     timer.finish()
     row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam,
