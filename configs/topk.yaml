@@ -74,6 +74,7 @@ training:
   warmup_epochs: 10
   early_stop_patience: 15
   early_stop_min_delta: 0.0
+  early_stop_min_epochs: 0 # no early stop before this epoch (configs/topk_gat.yaml: 80, past the demographics plateau)
   compile: false
   num_workers: 0           # pyg loader only
   loader: tensor          # tensor: batches assembled on the device (fast) | pyg: PyG DataLoader; identical results

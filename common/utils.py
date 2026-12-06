@@ -28,14 +28,19 @@ def calc_r2_corr(y_true, y_pred):
 
 
 class EarlyStopping:
-    """Stops training when the monitored loss hasn't improved for `patience` epochs.
+    """Stops training when the monitored loss hasn't improved for `patience` epochs, but never before epoch
+    `min_epochs`.
 
+    min_epochs exists because GATv2 runs first fit the demographics (within ~5 epochs) and sit on that plateau before
+    they use FC: at lr 0.005 they leave it after 22-57 epochs, and runs stopped earlier collapsed to demographics-only
+    R² (PLAN.md, 2026-12-06). The best state is tracked from epoch 1 either way.
     Keeps an on-device copy of the best state_dict so it can be restored after training.
     """
 
-    def __init__(self, patience=15, min_delta=0.0):
+    def __init__(self, patience=15, min_delta=0.0, min_epochs=0):
         self.patience = patience
         self.min_delta = min_delta
+        self.min_epochs = min_epochs
         self.best_loss = float('inf')
         self.best_epoch = 0
         self.best_state = None
@@ -50,4 +55,4 @@ class EarlyStopping:
             self.counter = 0
             return False
         self.counter += 1
-        return self.counter >= self.patience
+        return self.counter >= self.patience and epoch >= self.min_epochs

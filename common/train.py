@@ -97,7 +97,8 @@ def fit(model, loaders, train_cfg, device, y_preprocessor, epoch_callback=None):
     optimizer = torch.optim.AdamW(get_optimizer_params(model, train_cfg['weight_decay']), lr=train_cfg['lr'])
     scheduler = make_scheduler(optimizer, train_cfg['max_epochs'], train_cfg['warmup_epochs'])
     criterion = nn.MSELoss()
-    early_stopping = EarlyStopping(train_cfg['early_stop_patience'], train_cfg['early_stop_min_delta'])
+    early_stopping = EarlyStopping(train_cfg['early_stop_patience'], train_cfg['early_stop_min_delta'],
+                                   train_cfg.get('early_stop_min_epochs', 0))
 
     train_losses, val_losses, lrs = [], [], []
     with tqdm(range(1, train_cfg['max_epochs'] + 1), desc="Epochs", leave=False) as pbar:

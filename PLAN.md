@@ -332,9 +332,11 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] lr check (2026-12-06): **partial**. At lr 0.001, seeds 1 and 3 recovered, seed 4 still collapsed (see "Results and diagnosis (2026-12-06)")
 - [x] RL v2 λ = 0.005, 0.01 (2026-12-06): **invalid**, because the reward predictor collapsed to demographics only. λ 0.02/0.04 should be stopped
 - [x] Loss-curve plots + collapse flag in the top-K and RL summaries, and a predictor sanity check (2026-12-06). 114 fast tests pass
-- [ ] Diagnose: rerun the summaries (no training) on topk_gat, topk_gat_lr1e-3, rl_ppo, rl_ppo_v2; read the loss curves of healthy vs collapsed runs
-- [ ] Pick the fix (plateau → min epochs + longer patience; bad start → restarts / lr / architecture), then redo: GF top-K sweep, RL predictor, the λ sweep
-- [ ] Compare the RL curve with top-K in `rl_vs_topk_FC55_GF.png`
+- [x] Diagnose (2026-12-06): loss curves confirm the plateau cause; the collapsed runs were early-stopped before leaving it
+- [x] Fix (2026-12-06): `early_stop_min_epochs` (80) + patience 40, lr back to 0.005, max_epochs 300 for all GATv2 runs. 124 fast tests pass
+- [ ] GF top-K sweep with the fix → `topk_gat_v2` (30 runs, ~7.8 h); `collapsed_runs.csv` should be empty
+- [ ] RL v3 → `rl_ppo_v3`: predictor (check `predictor_uses_fc`, no "barely uses FC" warning), then agent + final for λ ∈ {0.005, 0.01, 0.02, 0.04}
+- [ ] Compare the RL curve with top-K in `rl_vs_topk_FC55_GF.png`; then decide on Optuna / masked-FC-row node features / collapse retries
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -386,7 +388,7 @@ So the claim to test: same R² with fewer edges, and better than top-|FC| at the
 | λ | Fixed sweep {0.005, 0.01, 0.02, 0.04}, one agent and one final GNN per λ, sharing one predictor |
 | Checkpoint | Greedy val objective `MSE − λ·(1 − keep)` (minus the greedy return) |
 | PPO batch | `subjects_per_iter` 1024 → 4096 (less noisy advantages; rollouts were 1.3 of 6.7 agent minutes), with **`patience` 20 → 10** (user decision): early stopping after 10 evals × 10 iterations × 4096 ≈ 410k episodes without val-objective improvement (first run: ≈ 205k). Each iteration is ~2–4× slower but moves the policy further; `minibatch_size` stays 1024 (the GPU-memory-limited setting) |
-| GATv2 lr | 0.005 → 0.001 in `configs/topk_gat.yaml` and `configs/rl.yaml` (predictor + final GNN, so they match). Check first on the collapsed runs (GF keep 1.0, seeds 1/3/4). The PPO policy lr (3e-4) is unchanged |
+| GATv2 lr | 0.005 → 0.001 in `configs/topk_gat.yaml` and `configs/rl.yaml` (predictor + final GNN, so they match). Check first on the collapsed runs (GF keep 1.0, seeds 1/3/4). The PPO policy lr (3e-4) is unchanged. **Reverted to 0.005 on 2026-12-06**, see "Change (2026-12-06, later)" |
 | Seeds | Top-K rerun keeps seeds 0–4 (paired before/after comparison; seed 0 = RL split) |
 | Scope | GF only (`sweep.tests: [GF]` in both configs) |
 
@@ -478,3 +480,26 @@ python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0.02 && python rl/f
 python common/export_results.py --config configs/rl.yaml                                 # aggregate-only copy into code_outputs/ (also runs after summaries)
 pytest tests && pytest -m slow                                                            # unit/pipeline + toy learning check
 ```
+
+## Change (2026-12-06, later): early stopping waits out the demographics plateau (user decisions)
+**Diagnosis (loss curves, commit 97bb5db).** Every GATv2 run fits demographics within ~5 epochs, sits on that plateau, and only later uses FC.
+- Escape epoch = first epoch with val loss more than 0.01 below that seed's own keep 0.0 best val loss (each seed is its own split, with demographics-only val losses from 0.936 to 0.985).
+  - lr 0.005, healthy runs: escape at epoch 22–57 (median 24 at keep 20%, 41 at keep 80%, 33 at keep 100%); best epochs 60–114.
+  - lr 0.001: escape at epoch 93–98.
+- Collapsed runs never escaped:
+  - lr 0.005, keep 1.0: seed 3 stopped at 24; seeds 1 and 4 at 77/82, with tiny plateau improvements resetting patience 15.
+  - lr 0.001: seed 4 stopped at 66.
+- RL v1 predictor: flat until ~epoch 100, still improving at the 200 cap. RL v2 predictor: stopped at 36, on the plateau.
+- Likely mechanism: node inputs are node-ID embeddings (the same for every subject), so FC enters only through the attention weights (0.3 attention dropout), while demographics feed the MLP head directly.
+- Gaps of 10–15 epochs between improvements already occurred under patience 15.
+
+**Decisions (user, 2026-12-06).**
+| Topic | Decision |
+|---|---|
+| Early stopping | New `training.early_stop_min_epochs` (`common/utils.py:EarlyStopping(min_epochs)`; `common/train.py` passes it, default 0): no stop before epoch **80**, then patience **40** (was 15). The minimum never kicks in for a healthy run (best epoch ≥ 60, + 40); it only keeps plateau-stuck runs going. Patience 20 would have stopped seeds 1/4 at about the same epochs as before. 40 vs 30 ≈ +40 min on the GF sweep. Best weights are restored, so longer patience never yields a worse model |
+| lr | Back to **0.005** (lr 0.001 escapes ~3× later and did not prevent the collapse) |
+| max_epochs | 200 → **300** (the v1 predictor was still improving at 200; the cosine schedule now spans 290 epochs after warmup) |
+| Scope | `configs/topk_gat.yaml` and `configs/rl.yaml` (training blocks still identical). The GCN base (`configs/topk.yaml`, min 0) and the Optuna configs are unchanged |
+| Not now | Collapse-retry safety net (check `collapsed_runs.csv` after the reruns first); Optuna (each trial has the same early-stopping rule and collapses are partly random, so it would select for lucky escapes; fair once training is reliable); masked-FC-row node features (would let FC enter directly; a later architecture option) |
+
+**Outputs.** `RL_outputs/topk_gat_v2` and `RL_outputs/rl_ppo_v3` (`paths.topk_results.fixed` points at topk_gat_v2). `topk_gat`, `topk_gat_lr1e-3`, `rl_ppo` and `rl_ppo_v2` are kept as they are. Tests: new `tests/test_utils.py` (min_epochs delays the stop, keeps the best state, and a minimum below the escape epoch doesn't help).

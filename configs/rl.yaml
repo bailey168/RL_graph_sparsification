@@ -11,10 +11,12 @@
 base: topk_gat_optuna.yaml
 
 paths:
-  # v2 (2026-12-05): sparsity term + GATv2 lr 0.001. The first run (no sparsity term, lr 0.005) stays in .../rl_ppo.
-  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v2
+  # v3 (2026-12-06): sparsity term + GATv2 lr 0.005 with plateau-aware early stopping (min 80 epochs, patience 40).
+  # Kept for the record: .../rl_ppo (no sparsity term) and .../rl_ppo_v2 (lr 0.001; the reward predictor collapsed to
+  # demographics only, so its λ runs are invalid).
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v3
   topk_results:           # comparison curve (read only); rl/summarize.py uses the entry matching rl.gnn_tuning
-    fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gat_lr1e-3/results.csv   # same lr as the RL GNNs
+    fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gat_v2/results.csv   # same training setup as the RL GNNs
     optuna: /scratch/bng/cartbind/data/RL_outputs/topk_gat_optuna/results.csv
 
 # Fixed GATv2 (rl.gnn_tuning: fixed), used for both the reward predictor and the final GNN. Same values as
@@ -36,12 +38,13 @@ model:
 
 training:
   batch_size: 512
-  max_epochs: 200
-  lr: 0.001               # was 0.005; lowered with configs/topk_gat.yaml (2026-12-05) so the two still match
+  max_epochs: 300         # same as configs/topk_gat.yaml (2026-12-06); the v1 predictor was still improving at 200
+  lr: 0.005               # same as configs/topk_gat.yaml (back from 0.001, 2026-12-06)
   weight_decay: 0.01
   warmup_epochs: 10
-  early_stop_patience: 15
+  early_stop_patience: 40     # same as configs/topk_gat.yaml (2026-12-06)
   early_stop_min_delta: 0.0
+  early_stop_min_epochs: 80   # no early stop before epoch 80 (past the demographics plateau)
   compile: false
   num_workers: 0          # pyg loader only
   loader: tensor          # tensor | pyg; identical results

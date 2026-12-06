@@ -6,8 +6,10 @@
 base: topk.yaml
 
 paths:
-  # lr 0.001 run (2026-12-05). The lr 0.005 results stay in .../topk_gat (3 of 5 GF seeds collapsed at keep 1.0).
-  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gat_lr1e-3
+  # v2 (2026-12-06): lr 0.005 + early stopping that waits out the demographics plateau (min 80 epochs, patience 40).
+  # Kept as they are: .../topk_gat (lr 0.005, patience 15; 3 of 5 GF seeds collapsed at keep 1.0) and
+  # .../topk_gat_lr1e-3 (lr 0.001 check of those 3 seeds; seed 4 still collapsed).
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gat_v2
 
 sweep:
   tests: [GF]             # GF only for now (DSST is driven by demographics); --tests overrides
@@ -28,12 +30,13 @@ model:
 
 training:
   batch_size: 512
-  max_epochs: 200
-  lr: 0.001               # was 0.005 (unstable: GF seeds collapsed to demographics-only R² at keep 1.0)
+  max_epochs: 300         # was 200; the RL v1 predictor was still improving at epoch 200
+  lr: 0.005               # back from 0.001 (2026-12-06): lr 0.001 leaves the demographics plateau ~3x later (epoch ~95)
   weight_decay: 0.01
   warmup_epochs: 10
-  early_stop_patience: 15
+  early_stop_patience: 40     # was 15: tiny improvements on the plateau kept resetting it, then it stopped there
   early_stop_min_delta: 0.0
+  early_stop_min_epochs: 80   # no early stop before epoch 80: healthy runs leave the plateau by epoch 22-57
   compile: false
   num_workers: 0          # pyg loader only
   loader: tensor          # tensor | pyg; identical results
