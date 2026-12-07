@@ -1,2 +1,1 @@
-fc,test,mask,keep_frac,seed,val_r2,test_r2,best_epoch,epochs_run
-FC55,GF,personal,1.0,4,0.03394627571105957,0.031085848808288574,188,228
+fc,test,mask,keep_frac,seed,val_r2,test_r2,best_epoch,epochs_run,attempts,escaped_plateau
