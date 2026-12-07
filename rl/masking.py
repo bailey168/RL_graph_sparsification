@@ -60,8 +60,9 @@ def topk_masks(scores, k):
 def masked_batch(edge_vals, mask, edge_list, num_nodes, demographics, y=None, eid=None):
     """Batched GATv2 graph (`edge_attr` format, as graphs.build_graphs(graph_format='edge_attr')) from masks.
 
-    edge_vals: (B, E) signed edge values; mask: (B, E) bool kept edges; edge_list: (E, 2) long node pairs;
-    demographics: (B, D). Kept edges appear in both directions with their value as a 1-d edge_attr; no self-loops
+    edge_vals: (B, E) signed edge values, or (B, E, F) edge features (the RL policy); mask: (B, E) bool kept edges;
+    edge_list: (E, 2) long node pairs; demographics: (B, D). Kept edges appear in both directions with their value as
+    a 1-d edge_attr (an F-d edge_attr for (B, E, F) input); no self-loops
     (GATv2Conv adds them). Kept-edge counts may differ between rows. All tensors on one device.
     """
     B = mask.shape[0]
@@ -74,7 +75,7 @@ def masked_batch(edge_vals, mask, edge_list, num_nodes, demographics, y=None, ei
     return TensorBatch(
         x=torch.arange(num_nodes, device=device).repeat(B),
         edge_index=torch.stack([torch.cat([src, dst]), torch.cat([dst, src])]),
-        edge_attr=torch.cat([w, w]).unsqueeze(-1),
+        edge_attr=torch.cat([w, w]) if w.dim() == 2 else torch.cat([w, w]).unsqueeze(-1),
         batch=graph_ids.repeat_interleave(num_nodes),
         demographics=demographics,
         y=y,

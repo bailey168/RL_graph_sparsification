@@ -11,10 +11,11 @@
 base: topk_gat_optuna.yaml
 
 paths:
-  # v3 (2026-12-06): sparsity term + GATv2 lr 0.005 with plateau-aware early stopping (min 80 epochs, patience 40).
-  # Kept for the record: .../rl_ppo (no sparsity term) and .../rl_ppo_v2 (lr 0.001; the reward predictor collapsed to
-  # demographics only, so its λ runs are invalid).
-  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v3
+  # v4 (2026-12-06): policy edge features z + sign + |FC| and a STOP warmup (the v3 remover was no better than random).
+  # Same reward predictor as v3: copy .../rl_ppo_v3/FC55/GF/predictor into v4 before the first agent run.
+  # Kept for the record: .../rl_ppo_v3 (z-only policy, no warmup), .../rl_ppo (no sparsity term) and .../rl_ppo_v2
+  # (lr 0.001; the reward predictor collapsed to demographics only, so its λ runs are invalid).
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v4
   topk_results:           # comparison curve (read only); rl/summarize.py uses the entry matching rl.gnn_tuning
     fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gat_v2/results.csv   # same training setup as the RL GNNs
     optuna: /scratch/bng/cartbind/data/RL_outputs/topk_gat_optuna/results.csv
@@ -79,6 +80,10 @@ rl:
     gnn_num_layers: 2
     mlp_hidden: 64        # edge-scoring, STOP and value MLPs
     init_stop_prob: 0.05  # initial per-step STOP probability (keeps early rollouts exploring deep sparsity)
+    edge_features: [z, sign, abs]   # per-edge policy inputs (trunk edge_attr + edge head), 2026-12-06 (v4):
+                          # z = per-edge z-scored FC (what the predictor sees; the only input in v1-v3, = a missing key),
+                          # sign = sign of the raw FC (±1), abs = |raw FC| / train RMS. (sign, abs) splits the raw value
+                          # without redundancy. No |FC| prior: the agent has to learn any ranking from the reward
 
   ppo:
     iterations: 1000          # max PPO iterations (rollout + update)
@@ -101,6 +106,12 @@ rl:
     target_kl: 0.03           # stop the epoch loop early when approx KL exceeds this
     eval_every: 10            # greedy val evaluation every N iterations (checkpoint = best val objective
                               # = MSE − λ·(1 − keep), the greedy val return; plain val MSE when λ = 0)
+    seed: null                # PPO seed (policy init, rollouts, minibatches); null = rl.seed. The split, A/B halves and
+                              # predictor always use rl.seed (e.g. --set rl.ppo.seed=1 rl.variant=s1 = a 2nd PPO seed)
+    stop_warmup_iters: 30     # P(STOP) frozen at init_stop_prob for the first 30 iterations (≈120k episodes), so the
+                              # remover learns on full-depth paths before STOP can collapse (v3 collapsed to "stop at
+                              # once" by iteration 11-30). Warmup evals are logged but are never the checkpoint and do
+                              # not count toward patience. 0 = no warmup (v1-v3)
     patience: 10              # stop after this many evaluations without val-objective improvement, i.e. after
                               # patience × eval_every × subjects_per_iter = 10 × 10 × 4096 ≈ 410k episodes (was 20 with
                               # 1024 subjects ≈ 205k; set 2026-12-05 together with the 4096 batch)

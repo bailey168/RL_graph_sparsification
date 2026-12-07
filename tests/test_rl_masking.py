@@ -103,3 +103,18 @@ def test_masked_loader_random_and_fixed(fc21):
     fixed[:, :7] = True
     b = next(iter(MaskedLoader(subjects, torch.tensor(edge_list), 21, batch_size=8, masks=fixed)))
     assert b.edge_index.shape[1] == 8 * 7 * 2
+
+
+def test_masked_batch_multi_feature_edge_attr(fc21):
+    """(B, E, F) edge features (the v4 policy) give an F-d edge_attr; the (B, E) path (the predictor) is unchanged."""
+    edge_list, X = fc21
+    vals = torch.tensor(X)
+    mask = torch.rand(vals.shape, generator=torch.Generator().manual_seed(0)) < 0.5
+    demo = torch.zeros(len(X), 2)
+    one = masked_batch(vals, mask, torch.tensor(edge_list), 21, demo)
+    feats = torch.stack([vals, -vals, vals.abs()], dim=-1)
+    multi = masked_batch(feats, mask, torch.tensor(edge_list), 21, demo)
+    K = int(mask.sum())
+    assert one.edge_attr.shape == (2 * K, 1) and multi.edge_attr.shape == (2 * K, 3)
+    assert torch.equal(multi.edge_index, one.edge_index)
+    assert torch.equal(multi.edge_attr[:, :1], one.edge_attr)

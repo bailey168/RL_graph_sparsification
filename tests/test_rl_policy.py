@@ -114,3 +114,91 @@ def test_forced_last_step_and_gradients(policy_setup):
     for p in policy.parameters():
         if p.grad is not None:
             assert torch.isfinite(p.grad).all()
+
+
+# ---- Edge features (rl.policy.edge_features, v4) and the STOP warmup (freeze_stop) ----
+import numpy as np   # noqa: E402
+
+FEATURES = ['z', 'sign', 'abs']
+
+
+def scaler(E, seed=1):
+    rng = np.random.default_rng(seed)
+    return rng.normal(0.2, 0.3, E).astype(np.float32), rng.uniform(0.1, 0.5, E).astype(np.float32)
+
+
+def make_policy(edge_list, features=None, seed=0, **cfg):
+    torch.manual_seed(seed)
+    c = {**POLICY_CFG, **cfg}
+    if features is not None:
+        c['edge_features'] = features
+    return ActorCritic(c, 21, 3, torch.tensor(edge_list), n_steps=20, edge_scaler=scaler(len(edge_list)))
+
+
+def test_edge_inputs_match_hand_computation(fc21):
+    edge_list, X = fc21
+    policy = make_policy(edge_list, FEATURES)
+    z = torch.tensor(X)
+    mean, scale = scaler(len(edge_list))
+    raw = X * scale + mean
+    rms = np.sqrt((scale ** 2 + mean ** 2).mean())
+    feats = policy.edge_inputs(z)
+    assert feats.shape == (len(X), len(edge_list), 3)
+    assert torch.allclose(feats[..., 0], z)
+    assert torch.equal(feats[..., 1], torch.sign(torch.tensor(raw)))
+    assert torch.allclose(feats[..., 2], torch.tensor(np.abs(raw) / rms), atol=1e-6)
+    assert torch.allclose(feats[..., 1] * feats[..., 2] * policy.fc_rms, torch.tensor(raw), atol=1e-5)   # exact split
+    assert policy.edge_inputs(feats) is feats   # precomputed features pass through
+
+
+def test_default_features_are_the_v3_policy(fc21):
+    """No edge_features key = ['z']: same parameter shapes as before (old checkpoints load), and the scaler buffers are
+    not part of the state dict."""
+    edge_list, _ = fc21
+    old = make_policy(edge_list)
+    explicit = make_policy(edge_list, ['z'])
+    assert old.edge_features == ['z']
+    assert {k: v.shape for k, v in old.state_dict().items()} == {k: v.shape for k, v in explicit.state_dict().items()}
+    assert old.edge_head[0].in_features == 2 * 16 + 1 + old.actor.context_dim
+    new = make_policy(edge_list, FEATURES)
+    assert new.edge_head[0].in_features == 2 * 16 + 3 + new.actor.context_dim
+    assert not any('edge_mean' in k or 'edge_scale' in k or 'fc_rms' in k for k in new.state_dict())
+    explicit.load_state_dict(old.state_dict())   # a v3 checkpoint loads into a ['z'] policy
+    with pytest.raises(ValueError):
+        ActorCritic({**POLICY_CFG, 'edge_features': ['z', 'abs']}, 21, 3, torch.tensor(edge_list), n_steps=20)
+    with pytest.raises(ValueError):
+        make_policy(edge_list, ['z', 'magnitude'])
+
+
+def test_precomputed_features_give_same_outputs(fc21):
+    edge_list, X = fc21
+    policy = make_policy(edge_list, FEATURES)
+    z, demo = torch.tensor(X), torch.randn(len(X), 3)
+    mask = torch.ones(len(X), len(edge_list), dtype=torch.bool)
+    mask[:, ::3] = False
+    logits, stop = policy.policy_logits(z, mask, 4, demo)
+    logits2, stop2 = policy.policy_logits(policy.edge_inputs(z), mask, 4, demo)
+    assert torch.allclose(logits, logits2) and torch.allclose(stop, stop2)
+    assert torch.allclose(policy.value(z, mask, 4, demo), policy.value(policy.edge_inputs(z), mask, 4, demo))
+    assert (logits[~mask] == NEG).all()
+
+
+def test_freeze_stop_is_constant_and_gets_no_gradient(fc21):
+    edge_list, X = fc21
+    policy = make_policy(edge_list, FEATURES)
+    z, demo = torch.tensor(X), torch.randn(len(X), 3)
+    mask = torch.ones(len(X), len(edge_list), dtype=torch.bool)
+    policy.freeze_stop = True
+    _, stop_logit = policy.policy_logits(z, mask, 0, demo)
+    assert torch.allclose(torch.sigmoid(stop_logit), torch.full((len(X),), 0.05))
+    stop = torch.tensor([True, False] * (len(X) // 2))
+    order = torch.arange(10).repeat(len(X), 1)
+    lp, ent, v = policy.evaluate_actions(z, mask, torch.zeros(len(X), dtype=torch.long), demo, stop, order)
+    (lp.sum() + ent.sum() + v.sum()).backward()
+    assert all(p.grad is None for p in policy.stop_head.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.edge_head.parameters())
+    policy.zero_grad()
+    policy.freeze_stop = False
+    lp, ent, v = policy.evaluate_actions(z, mask, torch.zeros(len(X), dtype=torch.long), demo, stop, order)
+    lp.sum().backward()
+    assert all(p.grad is not None for p in policy.stop_head.parameters())

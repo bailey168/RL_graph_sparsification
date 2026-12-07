@@ -309,9 +309,9 @@ Why: the proposal's main method. An RL agent prunes each subject's FC graph so t
 | Reward | **Changed 2026-12-05 (user decision): `r_t = (e_t − e_{t+1}) + λ·m_t/E`** per removal (m_t = edges removed, E = original edges; `rl.sparsity_lambda`, swept over {0.005, 0.01, 0.02, 0.04}); STOP gives 0; return = `(e_0 − e_stop) + λ·(1 − keep)`. See "Change (2026-12-05)". Originally: prediction performance only, no sparsity term. `r_t = e_t − e_{t+1}` per removal (e = squared error of the frozen predictor on the scaled target); STOP gives 0. Return = `e_0 − e_stop`, which is relative to the subject's own full-graph error and cancels subject difficulty. (Comparing with the previous step's error would telescope to a policy-independent constant under prune-to-0; with STOP it does not.) |
 | Reward predictor | GATv2 (`GATv2Net`, unchanged), frozen during RL, trained with **mask augmentation**: per graph, a keep level drawn uniformly from {0, 5, …, 100}% and that many edges kept uniformly at random. **Default (2026-11-23): fixed architecture, no Optuna** (`rl.gnn_tuning: fixed`, the `configs/topk_gat.yaml` values). Optional `rl.gnn_tuning: optuna` uses the same setup as `topk_gat_optuna` (search space, trials, seed 0, TPE). Early stopping (and the Optuna objective) uses val MSE on fixed, level-stratified random masks. |
 | Data split | Seed-0 70/15/15 split (the same as top-K Optuna). Train is split **50/50: half A trains the predictor, half B trains the agent**. Preprocessors are fit on the full train split. |
-| State | Current pruned graph (z-scored edge values), step t, and demographics. Node input = node-ID embedding only. Demographics and t/n_steps are **not** node features (changed 2026-11-22, see below): each trunk builds a context `[projected demo, t/n_steps]` used only at the heads. |
+| State | Current pruned graph (edge features: z-scored value in v1–v3; **v4 (2026-12-06): z + sign(raw FC) + |raw FC|/RMS**, see "Change (2026-12-06, round 2)"), step t, and demographics. Node input = node-ID embedding only. Demographics and t/n_steps are **not** node features (changed 2026-11-22, see below): each trunk builds a context `[projected demo, t/n_steps]` used only at the heads. |
 | Policy | Actor: GATv2 trunk → per-edge removal logit from a symmetric MLP `[h_i+h_j, h_i⊙h_j, w_ij, demo, t]`; STOP logit from pooled graph ⊕ demographics ⊕ t. Critic: separate GATv2 trunk → V(s). The m edges to remove are sampled without replacement (Plackett–Luce, Gumbel-top-m). Greedy action = STOP if p ≥ 0.5, else remove the top-m. |
-| PPO | Critic + GAE (**γ = 0.9**, λ = 0.95), clip 0.2, standard defaults, checked by hand (no Optuna over PPO). Checkpoint = best greedy val objective `MSE − λ·(1 − keep)` on stopped graphs under the frozen predictor (= val MSE when λ = 0; was val MSE until 2026-12-05). 4,096 subjects per iteration (was 1,024) and patience 10 evaluations (was 20) (2026-12-05). (γ was first 1; changed 2026-11-21, see below.) |
+| PPO | Critic + GAE (**γ = 0.9**, λ = 0.95), clip 0.2, standard defaults, checked by hand (no Optuna over PPO). Checkpoint = best greedy val objective `MSE − λ·(1 − keep)` on stopped graphs under the frozen predictor (= val MSE when λ = 0; was val MSE until 2026-12-05). 4,096 subjects per iteration (was 1,024) and patience 10 evaluations (was 20) (2026-12-05; batch kept after the 2026-12-06 ablation). **STOP warmup (v4, 2026-12-06): P(STOP) frozen at 0.05 for the first 30 iterations.** (γ was first 1; changed 2026-11-21, see below.) |
 | Final GNN | Fresh GATv2 trained on **agent-stopped graphs** (one per subject, at its own STOP point) of all train subjects. Fixed architecture by default, or the same Optuna setup as top-K with `rl.gnn_tuning: optuna` (same switch as the predictor). Test is reported once. |
 | Scope | FC55 × GF (DSST dropped 2026-12-05: driven by demographics). First run: FC55 × {GF, DSST} |
 
@@ -337,9 +337,11 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] GF top-K sweep with the fix → `topk_gat_v2` (2026-12-06): 29 of 30 healthy; keep 1.0 seed 4 still collapsed (see "Results and diagnosis (2026-12-06, top-K v2 / RL v3)")
 - [x] RL v3 → `rl_ppo_v3` (2026-12-06): predictor uses FC; the agent keeps every edge at λ ≤ 0.02 and is all-or-nothing at λ = 0.04
 - [x] Collapse retry, removal-order diagnostic, agent training curves + agent-runs table in the summary, `rl.variant` run dirs for the PPO batch-size ablation (2026-12-06, later). 154 fast tests pass
-- [ ] Rerun GF keep 1.0 seed 4 with the retry (`--keep 1.0 --seeds 4 --overwrite`); `collapsed_runs.csv` should be empty
-- [ ] PPO batch-size ablation (agent only, λ 0.02 / 0.04 × batch 1024 / 2048, patience matched by episodes) → `lam{λ}_bs{batch}/`
-- [ ] `rl/diagnose_removal.py` on all agents + `rl/summarize.py`; then decide the RL fix (e.g. a |FC| feature / prior in the edge head)
+- [x] Rerun GF keep 1.0 seed 4 with the retry: attempt 1 collapsed again, the retry (seed 1004) reached test R² 0.100; `collapsed_runs.csv` is empty (2026-12-06)
+- [x] PPO batch-size ablation (agent only, λ 0.02 / 0.04 × batch 1024 / 2048): no benefit, keep 4096 (see "Results (2026-12-06, round 2)")
+- [x] `rl/diagnose_removal.py` on all v3 + ablation agents: the agent's removal order is at random or worse; P(STOP) is flat along the path
+- [x] RL v4 code (2026-12-07): policy edge features z + sign + |FC| (no prior), STOP warmup, `rl.ppo.seed`, `final_gnn.py --skip-if-keep-all`, feature-permutation check in the diagnostic, output_dir `rl_ppo_v4`. 163 fast tests pass
+- [ ] RL v4 on the cluster (commands in "Change (2026-12-06, round 2)"): λ 0.02 / 0.04 / 0.08 with final GNNs; λ 0 control and λ 0.01 / 0.06 agents (final GNN only if they prune); 2nd PPO seed at λ 0.04; diagnostic + summary
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -559,3 +561,84 @@ version (patience 15, lr 0.001, now), so it comes from that seed's initialisatio
   python rl/diagnose_removal.py --tests GF
   python rl/summarize.py
   ```
+
+## Results (2026-12-06, round 2): seed-4 retry, removal diagnostic, PPO batch-size ablation
+
+**Top-K v2: fixed.** The retry rescued GF keep 1.0 seed 4 (attempt 1 collapsed again, val R² 0.034; the retry with
+seed 1004 reached test R² 0.100). `collapsed_runs.csv` is empty. All keep levels now have n = 5; test R²:
+
+| keep | 0 | 0.2 | 0.4 | 0.6 | 0.8 | 1.0 |
+|---|---|---|---|---|---|---|
+| R² | 0.031 | 0.075 | 0.085 | 0.087 | 0.093 | 0.098 ± 0.003 |
+
+**Removal diagnostic (`removal_quality` / `removal_objective`): the hypothesis is confirmed.**
+- Val R² at 60% keep on the frozen predictor (full graph 0.091): weakest-|FC|-first 0.084, random 0.072, the agents'
+  own orders 0.059–0.068 (at random or worse).
+- Best fixed keep level, val objective gain vs keep-all (more negative is better): λ 0.04: weakest-|FC|-first −0.0088
+  (keep 0.55) vs the agent's greedy run −0.0009; λ 0.02: −0.0018 (keep 0.75) vs 0; λ ≤ 0.01: nothing is worth pruning
+  even with the good order. On test every λ 0.04 agent is *worse* than keep-all (+0.0003 to +0.0016).
+- **P(STOP) is almost flat along the forced path** (≈0.56–0.69, < 0.05 change from 100% to 5% keep), so greedy stops
+  at step 0 or never: the all-or-nothing keep at λ 0.04. v3 collapsed to STOP-at-once by iteration 11–30, after which
+  deep states were rarely visited, so the remover and P(STOP) at depth got almost no signal.
+- Cause: the edge head saw only the per-edge z-score, which removes each edge's population mean; raw |FC| (the top-K
+  ranking) is not recoverable from it without learning edge identity under a noisy reward.
+
+**PPO batch size: no benefit.** 1024 / 2048 vs 4096 give the same objective within noise (val gain −0.0004 to −0.0011
+at λ 0.04, ≈0 at λ 0.02); bs1024 prunes more (keep 0.81 at λ 0.04) with the worst test objective (+0.0016). Minutes per
+100k episodes rise as the batch shrinks (greedy eval 2–4× as often per episode). Batch 4096 kept.
+
+**R² vs λ in v3 (test):** frozen predictor 0.0866 for λ ≤ 0.02 (no pruning), 0.0839 at λ 0.04 (keep 0.94); final GNN
+0.094 / 0.096 / 0.096 / 0.090 for λ 0.005 / 0.01 / 0.02 / 0.04 (top-K full graph 0.098).
+
+**Patience 10:** at λ ≤ 0.02 the val objective was exactly keep-all from iteration 30 on; at λ 0.04 it hovered within
+±0.001 of keep-all from ~iteration 90, so a longer patience would mostly select a luckier noisy evaluation. Kept.
+
+## Change (2026-12-06, round 2): RL v4 (user decisions)
+
+Decided with the user over several rounds:
+- **No |FC| prior** in the removal logits: the agent must find any top-K-like ranking from the reward alone.
+- **Policy edge features `rl.policy.edge_features: [z, sign, abs]`**: z = per-edge z-scored FC (kept: subject vs
+  population, what the predictor sees), sign = sign of raw FC (±1), abs = |raw FC| / train RMS of raw FC (one scalar
+  from the edge scaler, `sqrt(mean_e(scale² + mean²))`). (sign, abs) is an exact, non-redundant split of the raw value
+  (chosen over signed + |FC|, which is redundant), and lets the permutation check separate magnitude from sign. Raw FC
+  is recovered from z with the train-fitted scaler (non-persistent buffers; state dicts unchanged). Used as the GATv2
+  edge attributes of both trunks and in the edge head. A missing key = `[z]`, so v3 agents rebuild unchanged
+  (`load_agent` reads the agent's own `config.yaml`). The predictor and final GNN are unchanged (z only), so rewards
+  and the RL vs top-K comparison stay comparable.
+- **STOP warmup `rl.ppo.stop_warmup_iters: 30`**: the STOP logit is the constant logit(init_stop_prob) (no gradient)
+  for the first 30 iterations, so the remover learns on full-depth paths before STOP can collapse. Warmup evals are
+  logged (`stop_warmup` column) but are never the checkpoint and do not count toward patience. Does not steer toward
+  top-K. A run that ends inside the warmup keeps its last policy (warning).
+- **λ grid** 0.02 / 0.04 / 0.08 (with final GNNs); **λ 0 control** and **λ 0.01 / 0.06** agents, final GNN only if the
+  agent prunes (`final_gnn.py --skip-if-keep-all`: greedy val keep ≥ 0.999 → skipped, since the final GNN would be the
+  full-graph top-K keep 1.0 baseline); **2nd PPO seed at λ 0.04** (`rl.ppo.seed`, default = `rl.seed`; split, halves
+  and predictor stay on `rl.seed`) to measure run-to-run noise.
+- **Feature-permutation check** in `rl/diagnose_removal.py` → `feature_importance_{FC}_{TEST}.csv`: per agent and
+  feature, the val forced-path AUC (mean R² over levels 1–19) with that feature permuted across edges within each
+  subject, and P(STOP) on the full graph, intact vs permuted.
+- PPO batch 4096 and patience 10 unchanged. GNN training unchanged (max 300 epochs, min 80, patience 40, 1 retry).
+- Output dir `rl_ppo_v4` (export → `code_outputs/rl_ppo_v4`); the v3 predictor is copied in (same model and data).
+
+Cluster commands (tmux, repo folder):
+```bash
+mkdir -p /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v4/FC55/GF
+cp -r /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v3/FC55/GF/predictor /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v4/FC55/GF/
+# 1. core: agents + final GNNs
+for lam in 0.02 0.04 0.08; do
+  python rl/train_agent.py --tests GF --set rl.sparsity_lambda=$lam && \
+  python rl/final_gnn.py --tests GF --set rl.sparsity_lambda=$lam
+done
+# 2. control + extra agents, then the diagnostics
+for lam in 0 0.01 0.06; do python rl/train_agent.py --tests GF --set rl.sparsity_lambda=$lam; done
+python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0.04 rl.ppo.seed=1 rl.variant=s1
+python rl/diagnose_removal.py --tests GF
+# 3. final GNNs for the control/extras, only if their agent removes edges
+for lam in 0 0.01 0.06; do python rl/final_gnn.py --tests GF --set rl.sparsity_lambda=$lam --skip-if-keep-all; done
+python rl/summarize.py
+```
+Estimated 6–9 h typical (agents 0.4–1.8 h each depending on pruning depth, ~0.73 s per 1k removal steps; final GNNs
+~0.5 h each); worst case > 8 h. Ordered so the core results and diagnostics finish first.
+
+Success: v4 removal curves above random (ideally ≥ weakest-|FC|-first); greedy objective beats the best fixed
+weakest-|FC|-first level (−0.0088 at λ 0.04, −0.0018 at 0.02); P(STOP) varies along the path; the feature-importance
+table shows which of z / sign / |FC| the agent uses.

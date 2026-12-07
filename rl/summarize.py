@@ -268,15 +268,15 @@ def export_safe(df, name):
 
 
 def agent_config(agent_dir, cfg):
-    """rl.ppo of the run (agent/config.yaml snapshot), falling back to the current config."""
+    """rl block of the run (agent/config.yaml snapshot), falling back to the current config."""
     path = os.path.join(agent_dir, 'config.yaml')
     if os.path.exists(path):
         with open(path) as f:
             snap = yaml.safe_load(f) or {}
-        ppo = (snap.get('rl') or {}).get('ppo')
-        if ppo:
-            return ppo
-    return cfg['rl']['ppo']
+        rl = snap.get('rl') or {}
+        if rl.get('ppo'):
+            return rl
+    return cfg['rl']
 
 
 AGENT_TABLE_METRICS = ['val_objective', 'val_mse', 'val_mse_full', 'val_r2', 'val_r2_full', 'val_keep_frac_mean',
@@ -297,13 +297,19 @@ def agent_table(cfg, fc_type, test, out_dir):
             continue
         with open(path) as f:
             m = json.load(f)
-        ppo = agent_config(agent_dir, cfg)
+        rl = agent_config(agent_dir, cfg)
+        ppo = rl['ppo']
         batch = m.get('ppo_batch', ppo['subjects_per_iter'])
+        ppo_seed = ppo.get('seed')
         iterations = m['iterations_run']
         minutes = {c: m.get(f'time_{c}_min', np.nan) for c in AGENT_TIME_COMPONENTS}
         episodes_k = iterations * batch / 1000
         rows.append({'fc': fc_type, 'test': test, 'run': run_tag(lam, variant), 'sparsity_lambda': lam,
                      'variant': variant or '', 'ppo_batch': batch, 'ppo_patience': m.get('ppo_patience', ppo['patience']),
+                     'ppo_seed': m.get('ppo_seed', rl.get('seed') if ppo_seed is None else ppo_seed),
+                     'stop_warmup_iters': m.get('stop_warmup_iters', ppo.get('stop_warmup_iters') or 0),
+                     'edge_features': m.get('edge_features', '+'.join((rl.get('policy') or {}).get('edge_features')
+                                                                      or ['z'])),
                      'eval_every': ppo['eval_every'], 'iterations_run': iterations,
                      'best_iteration': m['best_iteration'], 'episodes_k': episodes_k,
                      'best_episodes_k': m['best_iteration'] * batch / 1000,
@@ -320,14 +326,12 @@ def agent_table(cfg, fc_type, test, out_dir):
     panels = (('val_objective_vs_keep_all', 'Greedy val objective − keep-all MSE\n(< 0: beats keeping every edge)'),
               ('val_keep_frac_mean', 'Greedy val mean edges kept'),
               ('agent_minutes_total', 'Agent training minutes'))
+    series = df['variant'].replace('', 'main')   # one line per run variant (main, bs1024, s1, ...) against λ
     for ax, (col, title) in zip(axes, panels):
-        for i, (lam, g) in enumerate(df.groupby('sparsity_lambda')):
-            g = g.sort_values('ppo_batch')
-            ax.plot(g['ppo_batch'], g[col], 'o-', color=f'C{i}', label=f'λ={lam:g}')
-        ax.set_xscale('log', base=2)
-        ax.set_xticks(sorted(df['ppo_batch'].unique()))
-        ax.set_xticklabels([str(int(b)) for b in sorted(df['ppo_batch'].unique())])
-        ax.set_xlabel('PPO batch (episodes per iteration)')
+        for i, (name, g) in enumerate(df.groupby(series)):
+            g = g.sort_values('sparsity_lambda')
+            ax.plot(g['sparsity_lambda'], g[col], 'o-', color=f'C{i}', label=name)
+        ax.set_xlabel('Sparsity λ')
         ax.set_title(title)
         ax.grid(alpha=0.3)
     axes[0].axhline(0, color='grey', lw=0.8)
@@ -353,7 +357,7 @@ def agent_curves(cfg, fc_type, test, out_dir):
         df = pd.read_csv(log_path)
         if os.path.exists(evals_path):
             df = df.merge(pd.read_csv(evals_path), on='iteration', how='left', suffixes=('', '_eval'))
-        batch = agent_config(agent_dir, cfg)['subjects_per_iter']
+        batch = agent_config(agent_dir, cfg)['ppo']['subjects_per_iter']
         df.insert(0, 'episodes_k', df['iteration'] * batch / 1000)
         for i, (k, v) in enumerate((('run', run_tag(lam, variant)), ('sparsity_lambda', lam),
                                     ('variant', variant or ''), ('ppo_batch', batch))):

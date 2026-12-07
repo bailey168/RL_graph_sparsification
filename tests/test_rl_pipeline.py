@@ -19,6 +19,7 @@ from rl.summarize import topk_results_path
 from test_topk_pipeline import make_fake_csv
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FEATURES = ['z', 'sign', 'abs']   # configs/rl.yaml rl.policy.edge_features (v4)
 
 
 def run_stage(tmp_path, script, *extra):
@@ -65,7 +66,8 @@ def test_rl_pipeline_end_to_end(tmp_path):
     # Agent (λ = 0.02, outputs in lam0.02/): stops early after 2 evaluations without improvement at most, or after 3
     # iterations
     lam = 'rl.sparsity_lambda=0.02'   # first extra argument: joins run_stage's --set list
-    proc = run_stage(tmp_path, 'train_agent.py', lam, '--iterations', '3')
+    warm = 'rl.ppo.stop_warmup_iters=1'   # iteration 1 is the STOP warmup, 2-3 are not
+    proc = run_stage(tmp_path, 'train_agent.py', lam, warm, '--iterations', '3')
     assert proc.returncode == 0, proc.stdout + proc.stderr
     agent = base / 'lam0.02' / 'agent'
     for f in ('best.pt', 'last.pt', 'log.csv', 'evals.csv', 'metrics.json', 'plots/learning_curves.png'):
@@ -82,11 +84,18 @@ def test_rl_pipeline_end_to_end(tmp_path):
     assert log['sparsity_return_mean'].to_numpy() == pytest.approx(0.02 * (1 - log['keep_frac_mean']).to_numpy(),
                                                                    abs=1e-6)
     assert log['p_stop_t0'].between(0, 1).all() and log['stop_frac_t0'].between(0, 1).all()
-    assert 'val_objective' in pd.read_csv(agent / 'evals.csv')
+    evals = pd.read_csv(agent / 'evals.csv')
+    assert 'val_objective' in evals
+    # STOP warmup: frozen P(STOP) = init_stop_prob, logged but never the checkpoint
+    assert evals['stop_warmup'].tolist()[:1] == [True] and not evals['stop_warmup'].iloc[1:].any()
+    assert not evals.loc[evals['stop_warmup'], 'best'].any() and metrics['best_iteration'] >= 2
+    assert log.loc[log['stop_warmup'], 'p_stop_t0'].to_numpy() == pytest.approx(0.05, abs=1e-6)
+    assert metrics['edge_features'] == 'z+sign+abs' and metrics['stop_warmup_iters'] == 1
+    assert metrics['ppo_seed'] == 0   # rl.ppo.seed null: rl.seed
 
     # Resume: an unfinished run continues from last.pt instead of restarting
     (agent / 'metrics.json').unlink()
-    proc = run_stage(tmp_path, 'train_agent.py', lam, '--iterations', '4')
+    proc = run_stage(tmp_path, 'train_agent.py', lam, warm, '--iterations', '4')
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert 'Resuming from iteration 3' in proc.stdout
     assert pd.read_csv(agent / 'log.csv')['iteration'].tolist() == [1, 2, 3, 4]
@@ -117,9 +126,12 @@ def test_rl_pipeline_end_to_end(tmp_path):
     assert len(pd.read_csv(tmp_path / 'out' / 'results.csv')) == 1
 
     # A second λ (0, the default) reuses the shared predictor and writes to lam0/
+    # (default STOP warmup of 30 iterations: a 2-iteration run ends inside it and keeps its last policy)
     for script, extra in (('train_agent.py', ('--iterations', '2')), ('final_gnn.py', ('--max-epochs', '2'))):
         proc = run_stage(tmp_path, script, *extra)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        if script == 'train_agent.py':
+            assert 'training ended within the STOP warmup' in proc.stdout
     assert (base / 'lam0' / 'agent' / 'metrics.json').exists() and (base / 'lam0' / 'final' / 'metrics.json').exists()
     assert sorted(pd.read_csv(tmp_path / 'out' / 'results.csv')['sparsity_lambda']) == [0.0, 0.02]
 
@@ -156,20 +168,32 @@ def test_rl_pipeline_end_to_end(tmp_path):
 
     # A variant agent (PPO batch-size ablation: rl.variant) without a final GNN, in lam0.02_bs8/
     proc = run_stage(tmp_path, 'train_agent.py', lam, 'rl.variant=bs8', 'rl.ppo.subjects_per_iter=8',
-                     'rl.ppo.patience=4', '--iterations', '2')
+                     'rl.ppo.patience=4', 'rl.ppo.seed=1', warm, '--iterations', '2')
     assert proc.returncode == 0, proc.stdout + proc.stderr
     variant_metrics = json.loads((base / 'lam0.02_bs8' / 'agent' / 'metrics.json').read_text())
     assert variant_metrics['variant'] == 'bs8' and variant_metrics['ppo_batch'] == 8
     assert variant_metrics['episodes'] == 8 * variant_metrics['iterations_run']
+    assert variant_metrics['ppo_seed'] == 1
+
+    # A v3-style agent (z-only policy, no warmup) that stops at once: it must still load from its own saved config
+    # under the v4 default config, and --skip-if-keep-all skips its final GNN
+    proc = run_stage(tmp_path, 'train_agent.py', lam, 'rl.variant=v3z', 'rl.policy.edge_features=[z]',
+                     'rl.ppo.stop_warmup_iters=0', 'rl.policy.init_stop_prob=0.999', '--iterations', '1')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    v3z = json.loads((base / 'lam0.02_v3z' / 'agent' / 'metrics.json').read_text())
+    assert v3z['edge_features'] == 'z' and v3z['val_keep_frac_mean'] == 1.0
+    proc = run_stage(tmp_path, 'final_gnn.py', lam, 'rl.variant=v3z', '--max-epochs', '1', '--skip-if-keep-all')
+    assert proc.returncode == 0 and 'agent keeps every edge' in proc.stdout, proc.stdout + proc.stderr
+    assert not (base / 'lam0.02_v3z' / 'final' / 'metrics.json').exists()
     cfg = load_config(os.path.join(ROOT, 'configs', 'rl.yaml'), [f'paths.output_dir={tmp_path / "out"}'])
-    assert agent_runs(cfg, 'FC21', 'GF') == [(0.0, None), (0.02, None), (0.02, 'bs8')]
+    assert agent_runs(cfg, 'FC21', 'GF') == [(0.0, None), (0.02, None), (0.02, 'bs8'), (0.02, 'v3z')]
     assert lambda_runs(cfg, 'FC21', 'GF') == [0.0, 0.02]
 
     # Removal-order diagnostic on every finished agent, then the summary (agent tables and curves)
     proc = run_stage(tmp_path, 'diagnose_removal.py')
     assert proc.returncode == 0, proc.stdout + proc.stderr
     quality = pd.read_csv(summary / 'removal_quality_FC21_GF.csv')
-    orders = {'weak_fc_first', 'random', 'agent_lam0', 'agent_lam0.02', 'agent_lam0.02_bs8'}
+    orders = {'weak_fc_first', 'random', 'agent_lam0', 'agent_lam0.02', 'agent_lam0.02_bs8', 'agent_lam0.02_v3z'}
     assert set(quality['order']) == orders
     for (split, order), g in quality.groupby(['split', 'order']):
         assert g['level'].tolist() == list(range(21)), (split, order)
@@ -182,9 +206,19 @@ def test_rl_pipeline_end_to_end(tmp_path):
     assert agent_rows['p_stop_mean'].between(0, 1).all()
     assert quality.loc[~quality['order'].str.startswith('agent_'), 'p_stop_mean'].isna().all()
     objective = pd.read_csv(summary / 'removal_objective_FC21_GF.csv')
-    assert len(objective) == 3 * 3 and set(objective['order']) == {'agent', 'weak_fc_first', 'random'}
+    assert len(objective) == 4 * 3 and set(objective['order']) == {'agent', 'weak_fc_first', 'random'}
     assert (objective['val_gain_vs_keep_all'] <= 1e-9).all()   # level 0 (keep all) is always a candidate
     assert (summary / 'removal_quality_FC21_GF.png').exists()
+    importance = pd.read_csv(summary / 'feature_importance_FC21_GF.csv')
+    by_run = importance.groupby('run')['feature'].apply(list).to_dict()
+    assert by_run == {'lam0': FEATURES, 'lam0.02': FEATURES, 'lam0.02_bs8': FEATURES, 'lam0.02_v3z': ['z']}
+    assert importance['auc_drop'].to_numpy() == pytest.approx((importance['auc'] - importance['auc_permuted'])
+                                                              .to_numpy())
+    assert importance[['auc', 'auc_permuted']].notna().all().all()
+    assert importance[['p_stop0', 'p_stop0_permuted']].stack().between(0, 1).all()
+    # The intact AUC is the agent's own forced path: mean val R² over levels 1..19 of removal_quality
+    own = quality[(quality['split'] == 'val') & (quality['order'] == 'agent_lam0.02') & quality['level'].between(1, 19)]
+    assert importance.loc[importance['run'] == 'lam0.02', 'auc'].iloc[0] == pytest.approx(own['r2'].mean(), abs=1e-6)
 
     proc = subprocess.run([sys.executable, os.path.join(ROOT, 'rl', 'summarize.py'), '--config',
                            os.path.join(ROOT, 'configs', 'rl.yaml'), '--set', f'paths.output_dir={tmp_path / "out"}',
@@ -192,20 +226,24 @@ def test_rl_pipeline_end_to_end(tmp_path):
                            f'paths.topk_results={tmp_path / "topk.csv"}'], capture_output=True, text=True, cwd=ROOT)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     runs = pd.read_csv(summary / 'agent_runs_FC21_GF.csv')
-    assert runs['run'].tolist() == ['lam0', 'lam0.02', 'lam0.02_bs8']
+    assert runs['run'].tolist() == ['lam0', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z']
     assert runs.set_index('run').loc['lam0.02_bs8', 'ppo_batch'] == 8
+    assert runs.set_index('run')['ppo_seed'].to_dict() == {'lam0': 0, 'lam0.02': 0, 'lam0.02_bs8': 1, 'lam0.02_v3z': 0}
+    assert runs.set_index('run')['edge_features'].to_dict()['lam0.02_v3z'] == 'z'
+    assert runs.set_index('run')['stop_warmup_iters'].to_dict() == {'lam0': 30, 'lam0.02': 1, 'lam0.02_bs8': 1,
+                                                                     'lam0.02_v3z': 0}
     assert runs.set_index('run').loc['lam0.02', 'ppo_batch'] == 32   # from the agent's config.yaml snapshot
     assert (runs['episodes_k'] == runs['iterations_run'] * runs['ppo_batch'] / 1000).all()
     assert (summary / 'agent_runs_FC21_GF.png').exists() and (summary / 'agent_curves_FC21_GF.png').exists()
     curves = pd.read_csv(summary / 'agent_curves_FC21_GF.csv')
-    assert set(curves['run']) == {'lam0', 'lam0.02', 'lam0.02_bs8'}
+    assert set(curves['run']) == {'lam0', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z'}
     assert {'p_stop_t0', 'val_objective', 'episodes_k'} <= set(curves.columns)
     assert sorted(pd.read_csv(summary / 'rl_results.csv')['sparsity_lambda']) == [0.0, 0.02]   # no final for bs8
     assert 'lam0.02_bs8' in set(pd.read_csv(summary / 'timing.csv').fillna('')
                                 .apply(lambda r: run_tag(r['sparsity_lambda'], r['variant'] or None), axis=1))
     files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
     for f in ('removal_quality_FC21_GF.csv', 'removal_objective_FC21_GF.csv', 'agent_runs_FC21_GF.csv',
-              'agent_curves_FC21_GF.csv'):
+              'agent_curves_FC21_GF.csv', 'feature_importance_FC21_GF.csv'):
         assert f'summary/{f}' in files, files
     for f in files:
         if f.endswith('.csv'):

@@ -12,9 +12,13 @@ Output in {output_dir}/{FC}/{TEST}/lam{λ}/final/ (λ = rl.sparsity_lambda; the 
   metrics.json (written last; includes time_*_min, {predictor,agent,final}_minutes and pipeline_minutes_total, the
   whole run's compute time summed from the three stages' timing.json). Also appends a row to {output_dir}/results.csv, then runs rl/summarize.py.
 
+--skip-if-keep-all: skip the run (exit 0) when the greedy agent keeps every edge on val (mean keep >= 0.999): its
+final GNN would be the full-graph GATv2, i.e. the top-K keep 1.0 baseline that already exists.
+
 Example:
     python rl/final_gnn.py --tests GF --max-subjects 2000 --max-epochs 5 --set rl.sparsity_lambda=0.02
 """
+import json
 import os
 import sys
 import traceback
@@ -38,6 +42,17 @@ from rl.summarize import auto_summarize
 from rl.train_agent import load_agent, load_frozen_predictor
 from rl.timing import StageTimer, pipeline_timing
 from topk.run_sweep import append_row, free_memory, write_json
+
+KEEP_ALL_FRAC = 0.999   # --skip-if-keep-all: an agent at or above this greedy val mean keep counts as keeping all
+
+
+def agent_keeps_all(agent_dir):
+    """True when the finished agent's greedy val mean keep fraction is >= KEEP_ALL_FRAC (False if not finished)."""
+    path = os.path.join(agent_dir, 'metrics.json')
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
+        return json.load(f).get('val_keep_frac_mean', 0.0) >= KEEP_ALL_FRAC
 
 
 def prune_all(cfg, data, predictor, policy, out_dir):
@@ -98,6 +113,8 @@ def main():
     parser.add_argument('--n-trials', type=int, help='Override optuna.n_trials (rl.gnn_tuning=optuna only)')
     parser.add_argument('--max-epochs', type=int, help='Override training.max_epochs')
     parser.add_argument('--no-summary', action='store_true', help="Don't run rl/summarize.py at the end")
+    parser.add_argument('--skip-if-keep-all', action='store_true',
+                        help='Skip when the agent keeps every edge on val (final GNN = full-graph top-K keep 1.0)')
     args = parser.parse_args()
     cfg, fc_types, tests = load_cli_config(args)
     if args.max_epochs is not None:
@@ -121,6 +138,10 @@ def main():
                 clear_stage(out_dir, STUDY_FILES)
             if os.path.exists(os.path.join(out_dir, 'metrics.json')):
                 print(f"[{fc_type}|{test}] Final GNN complete, skipping")
+                continue
+            if args.skip_if_keep_all and agent_keeps_all(stage_dir(cfg, fc_type, test, 'agent')):
+                print(f"[{fc_type}|{test}] {run_tag(sparsity_lambda(cfg), run_variant(cfg))}: agent keeps every edge; "
+                      f"final GNN = full-graph top-K keep 1.0; skipped")
                 continue
             print(f"\n=== {fc_type} | {test} | final GNN on agent-stopped graphs | "
                   f"{run_tag(sparsity_lambda(cfg), run_variant(cfg))} ===")

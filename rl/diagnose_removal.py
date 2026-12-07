@@ -16,6 +16,11 @@ Writes to {output_dir}/summary/ (then the aggregate-only export into the repo, c
                                       on val by objective = MSE − λ·(1 − keep), with its val and test objective, next to
                                       the agent's own greedy result (its removal order + its STOP) and keep-all
   removal_quality_{FC}_{TEST}.png     R² vs keep % per order (val, test) and the agents' P(STOP) along the path
+  feature_importance_{FC}_{TEST}.csv  per agent run and policy edge feature (z / sign / abs, rl.policy.edge_features):
+                                      the forced removal path on val with that feature permuted across edges within
+                                      each subject. auc = mean val R² over levels 1..n-1 of the path (higher = better
+                                      removal order); auc_drop = auc − auc_permuted (> 0: the agent uses the feature);
+                                      p_stop0 = mean P(STOP) on the full graph, intact vs permuted
 
 Uses the shared reward predictor and the saved agents only (no training): minutes on a GPU.
 
@@ -52,9 +57,11 @@ BASELINES = ('weak_fc_first', 'random')
 SPLIT_NAMES = ('val', 'test')
 
 
-def agent_masks(policy, subjects, schedule, batch_size):
+def agent_masks(policy, subjects, schedule, batch_size, edge_inputs=None):
     """Forced greedy removal by the agent. Yields (level, (n, E) mask) for levels 0..n, and fills p_stop[level]
-    (mean P(STOP) of the agent at that level; no decision at the last level)."""
+    (mean P(STOP) of the agent at that level; no decision at the last level). edge_inputs: precomputed (n, E, F) policy
+    edge features (default: computed from the subjects' z-scored FC)."""
+    vals = subjects.edge_vals if edge_inputs is None else edge_inputs
     n_steps = len(schedule) - 1
     n, E = subjects.edge_vals.shape
     masks = torch.ones(n, E, dtype=torch.bool, device=subjects.y.device)
@@ -65,7 +72,7 @@ def agent_masks(policy, subjects, schedule, batch_size):
         stops = []
         for start in range(0, n, batch_size):
             sl = slice(start, start + batch_size)
-            logits, stop_logit = policy.policy_logits(subjects.edge_vals[sl], masks[sl], t, subjects.demo[sl])
+            logits, stop_logit = policy.policy_logits(vals[sl], masks[sl], t, subjects.demo[sl])
             stops.append(torch.sigmoid(stop_logit))
             masks[sl] = masks[sl].scatter(1, logits.topk(m, dim=1).indices, False)
         p_stop.append(torch.cat(stops).mean().item())
@@ -129,6 +136,41 @@ def removal_quality(cfg, fc_type, test, data, predictor, runs, device):
             del policy
             free_memory()
     return pd.DataFrame(rows), greedy
+
+
+def path_summary(policy, predictor, subjects, data, schedule, batch_size, edge_inputs):
+    """(auc = mean R² over the interior levels of the forced removal path, mean P(STOP) on the full graph)."""
+    keys = {'order': 'agent_features'}
+    rows = score_path(agent_masks(policy, subjects, schedule, batch_size, edge_inputs), predictor, subjects, data,
+                      data.preprocessors['y'], keys)
+    return float(np.mean([r['r2'] for r in rows[1:-1]])), rows[0]['p_stop_mean']
+
+
+def feature_importance(cfg, fc_type, test, data, predictor, runs, device):
+    """Rows of feature_importance_*.csv: per agent run and policy edge feature, the val forced-path AUC and P(STOP)
+    at step 0 with that feature permuted across edges within each subject (one seeded permutation per subject)."""
+    schedule = removal_schedule(data.num_edges, cfg['rl']['n_steps'])
+    batch_size = cfg['rl']['ppo']['eval_batch_size']
+    subjects = data.sets['val']
+    rows = []
+    with torch.no_grad():
+        for lam, variant in runs:
+            policy = load_agent(cfg, data, stage_dir(cfg, fc_type, test, 'agent', lam, variant), device)
+            feats = policy.edge_inputs(subjects.edge_vals)
+            auc, p0 = path_summary(policy, predictor, subjects, data, schedule, batch_size, feats)
+            generator = torch.Generator().manual_seed(cfg['rl']['seed'] + 7)
+            for j, name in enumerate(policy.edge_features):
+                perm = torch.rand(feats.shape[:2], generator=generator).argsort(dim=1).to(feats.device)
+                shuffled = feats.clone()
+                shuffled[..., j] = feats[..., j].gather(1, perm)
+                auc_p, p0_p = path_summary(policy, predictor, subjects, data, schedule, batch_size, shuffled)
+                rows.append({'fc': fc_type, 'test': test, 'run': run_tag(lam, variant), 'sparsity_lambda': lam,
+                             'variant': variant or '', 'feature': name, 'auc': auc, 'auc_permuted': auc_p,
+                             'auc_drop': auc - auc_p, 'p_stop0': p0, 'p_stop0_permuted': p0_p})
+                del shuffled
+            del policy, feats
+            free_memory()
+    return pd.DataFrame(rows)
 
 
 def removal_objective(quality, greedy, runs):
@@ -210,12 +252,14 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     predictor = load_frozen_predictor(cfg, fc_type, test, data, device)
     quality, greedy = removal_quality(cfg, fc_type, test, data, predictor, runs, device)
     objective = removal_objective(quality, greedy, runs)
+    importance = feature_importance(cfg, fc_type, test, data, predictor, runs, device)
 
     out_dir = os.path.join(cfg['paths']['output_dir'], 'summary')
     os.makedirs(out_dir, exist_ok=True)
     tag = f'{fc_type}_{test}'
     quality.to_csv(os.path.join(out_dir, f'removal_quality_{tag}.csv'), index=False)
     objective.to_csv(os.path.join(out_dir, f'removal_objective_{tag}.csv'), index=False)
+    importance.to_csv(os.path.join(out_dir, f'feature_importance_{tag}.csv'), index=False)
     plot_quality(quality, f'{fc_type} | {test}: which edges does the agent remove?',
                  os.path.join(out_dir, f'removal_quality_{tag}.png'))
 
@@ -225,9 +269,12 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     print(val.iloc[::2].round(4).to_string())
     print(objective[['run', 'order', 'best_keep_frac', 'val_gain_vs_keep_all', 'test_gain_vs_keep_all',
                      'agent_greedy_val_keep', 'agent_greedy_val_gain_vs_keep_all']].round(4).to_string(index=False))
+    print("Feature permutation (val forced-path AUC = mean R² over keep levels; drop > 0: the agent uses it):")
+    print(importance[['run', 'feature', 'auc', 'auc_permuted', 'auc_drop', 'p_stop0', 'p_stop0_permuted']]
+          .round(4).to_string(index=False))
     del predictor, data
     free_memory()
-    return quality, objective
+    return quality, objective, importance
 
 
 def main():

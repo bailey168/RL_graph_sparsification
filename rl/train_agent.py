@@ -6,6 +6,12 @@ Every `eval_every` iterations the greedy agent is evaluated on the val subjects 
 the train/val gap); the checkpoint with the lowest val objective = MSE − λ·(1 − keep) on agent-stopped graphs (frozen
 predictor, scaled target; minus the greedy return, so it is plain val MSE when λ = 0) is kept, and training stops
 after `patience` evaluations without improvement.
+STOP warmup (rl.ppo.stop_warmup_iters, 2026-12-06): for the first W iterations the STOP probability is frozen at
+rl.policy.init_stop_prob, so the remover learns on full-depth paths before STOP can collapse. Evaluations during the
+warmup are logged (stop_warmup column; the greedy agent then prunes to 0 edges, so the val objective traces the
+remover's ranking) but cannot become the best checkpoint and do not count toward patience.
+PPO seed: rl.ppo.seed (default: rl.seed) seeds the policy initialisation and the rollout / minibatch generators only;
+the split, A/B halves and predictor stay on rl.seed (a second PPO seed measures run-to-run noise).
 
 Output in {output_dir}/{FC}/{TEST}/lam{λ}[_{rl.variant}]/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
 evaluations, incl. eval seconds), best.pt (policy), last.pt (resume state), config.yaml, plots/learning_curves.png,
@@ -47,15 +53,37 @@ from topk.run_sweep import append_row, free_memory, write_json
 AGENT_FILES = ('metrics.json', 'best.pt', 'last.pt', 'log.csv', 'evals.csv', TIMING_FILE)
 
 
-def build_policy(cfg, data, device):
-    return ActorCritic(cfg['rl']['policy'], data.num_nodes, data.demo_dim, data.edge_list,
-                       cfg['rl']['n_steps']).to(device)
+def build_policy(cfg, data, device, policy_cfg=None):
+    edge_pre = data.preprocessors.get('edge')
+    edge_scaler = (edge_pre.mean_, edge_pre.scale_) if edge_pre is not None else None
+    return ActorCritic(policy_cfg or cfg['rl']['policy'], data.num_nodes, data.demo_dim, data.edge_list,
+                       cfg['rl']['n_steps'], edge_scaler=edge_scaler).to(device)
+
+
+def saved_policy_cfg(cfg, agent_dir):
+    """rl.policy of the agent's own config.yaml (so v3 agents rebuild with their own edge features), else cfg's."""
+    path = os.path.join(agent_dir, 'config.yaml')
+    if os.path.exists(path):
+        with open(path) as f:
+            saved = (yaml.safe_load(f) or {}).get('rl', {}).get('policy')
+        if saved:
+            return saved
+    return cfg['rl']['policy']
 
 
 def load_agent(cfg, data, agent_dir, device):
-    policy = build_policy(cfg, data, device)
+    policy = build_policy(cfg, data, device, saved_policy_cfg(cfg, agent_dir))
     policy.load_state_dict(torch.load(os.path.join(agent_dir, 'best.pt'), map_location=device))
     return policy.eval()
+
+
+def ppo_seed(cfg):
+    seed = cfg['rl']['ppo'].get('seed')
+    return cfg['rl']['seed'] if seed is None else int(seed)
+
+
+def stop_warmup_iters(cfg):
+    return int(cfg['rl']['ppo'].get('stop_warmup_iters') or 0)
 
 
 def load_frozen_predictor(cfg, fc_type, test, data, device):
@@ -124,17 +152,18 @@ def plot_learning_curves(agent_dir):
 def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iterations, timer):
     rl_cfg, ppo_cfg = cfg['rl'], cfg['rl']['ppo']
     seed, n_steps = rl_cfg['seed'], rl_cfg['n_steps']
+    train_seed, warmup = ppo_seed(cfg), stop_warmup_iters(cfg)
     lam = sparsity_lambda(cfg)
     os.makedirs(agent_dir, exist_ok=True)
     setup_start = time.perf_counter()
     with open(os.path.join(agent_dir, 'config.yaml'), 'w') as f:
         yaml.safe_dump(snapshot(cfg, fc=fc_type, test=test, stage='agent'), f, sort_keys=False)
 
-    set_deterministic_training(seed)
+    set_deterministic_training(train_seed)
     policy = build_policy(cfg, data, device)
     optimizer = torch.optim.Adam(policy.parameters(), lr=ppo_cfg['lr'])
-    cpu_gen = torch.Generator().manual_seed(seed)
-    dev_gen = torch.Generator(device=device).manual_seed(seed)
+    cpu_gen = torch.Generator().manual_seed(train_seed)
+    dev_gen = torch.Generator(device=device).manual_seed(train_seed)
     env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
     agent_set, val_set = data.sets['train_agent'], data.sets['val']
     n_check = min(len(val_set), len(agent_set))
@@ -161,6 +190,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     batch_size = ppo_cfg['eval_batch_size']
     pending = {'ppo_rollout': 0.0, 'ppo_update': 0.0}   # added to the timer at each checkpoint, in step with last.pt
     for it in range(state['iteration'] + 1, iterations + 1):
+        policy.freeze_stop = it <= warmup
         timer.sync()
         t0 = time.perf_counter()
         idx = torch.randperm(len(agent_set), generator=cpu_gen)[:ppo_cfg['subjects_per_iter']].to(device)
@@ -173,7 +203,8 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
         t2 = time.perf_counter()
         pending['ppo_rollout'] += t1 - t0
         pending['ppo_update'] += t2 - t1
-        append_row(log_path, {'iteration': it, **roll.stats, **stats, 'seconds': t2 - t0,
+        append_row(log_path, {'iteration': it, 'stop_warmup': policy.freeze_stop, **roll.stats, **stats,
+                              'seconds': t2 - t0,
                               'rollout_seconds': t1 - t0, 'update_seconds': t2 - t1})
 
         if it % ppo_cfg['eval_every'] == 0 or it == iterations:
@@ -181,17 +212,19 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                                  lam)
             tr = greedy_metrics(run_greedy(policy, env, train_check, batch_size), train_check, y_pre, data.num_edges,
                                 'train_', lam)
-            improved = val['val_objective'] < state['best_val_objective']
+            in_warmup = policy.freeze_stop   # warmup evals: logged, never the checkpoint, no patience
+            improved = not in_warmup and val['val_objective'] < state['best_val_objective']
             if improved:
                 state.update(best_val_objective=val['val_objective'], best_iteration=it, evals_since_best=0)
                 torch.save(policy.state_dict(), best_path)
-            else:
+            elif not in_warmup:
                 state['evals_since_best'] += 1
             state['iteration'] = it
             torch.save({'policy': policy.state_dict(), 'optimizer': optimizer.state_dict(), 'state': state,
                         'cpu_gen': cpu_gen.get_state(), 'dev_gen': dev_gen.get_state()}, last_path)
             eval_seconds = time.perf_counter() - t2
-            append_row(evals_path, {'iteration': it, **val, **tr, 'best': improved, 'eval_seconds': eval_seconds})
+            append_row(evals_path, {'iteration': it, 'stop_warmup': in_warmup, **val, **tr, 'best': improved,
+                                    'eval_seconds': eval_seconds})
             for name, seconds in pending.items():
                 timer.add(name, seconds, save=False)
             timer.add('ppo_eval', eval_seconds)
@@ -200,11 +233,17 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                   f"P(STOP|t=0)={roll.stats['p_stop_t0']:.2f} | greedy val obj={val['val_objective']:.4f} "
                   f"MSE={val['val_mse']:.4f} (full {val['val_mse_full']:.4f}) "
                   f"R²={val['val_r2']:.4f} keep={val['val_keep_frac_mean']:.2f} | half B MSE={tr['train_mse']:.4f}"
-                  f"{' *' if improved else ''} ({(time.time() - start) / 60:.1f}m)", flush=True)
+                  f"{' *' if improved else ''}{' (STOP warmup)' if in_warmup else ''} "
+                  f"({(time.time() - start) / 60:.1f}m)", flush=True)
             if state['evals_since_best'] >= ppo_cfg['patience']:
                 print(f"  Early stop: no val-objective improvement in {ppo_cfg['patience']} evaluations")
                 break
 
+    policy.freeze_stop = False
+    if not os.path.exists(best_path):   # the run ended inside the STOP warmup (e.g. a short smoke run)
+        print("  Warning: training ended within the STOP warmup; using the last policy as the checkpoint")
+        torch.save(policy.state_dict(), best_path)
+        state['best_iteration'] = state['iteration']
     with timer.section('final_eval'):
         plot_learning_curves(agent_dir)
         policy = load_agent(cfg, data, agent_dir, device)
@@ -215,7 +254,8 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     timer.finish()
     row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam, 'variant': run_variant(cfg),
            'best_iteration': state['best_iteration'], 'iterations_run': state['iteration'],
-           'ppo_batch': ppo_cfg['subjects_per_iter'], 'ppo_patience': ppo_cfg['patience'],
+           'ppo_batch': ppo_cfg['subjects_per_iter'], 'ppo_patience': ppo_cfg['patience'], 'ppo_seed': train_seed,
+           'stop_warmup_iters': warmup, 'edge_features': '+'.join(policy.edge_features),
            'episodes': state['iteration'] * ppo_cfg['subjects_per_iter'],
            'n_agent': len(agent_set), 'minutes': (time.time() - start) / 60,
            **metrics, **timer.flat()}
@@ -243,7 +283,8 @@ def main():
                 continue
             print(f"\n=== {fc_type} | {test} | PPO agent | {run_tag(sparsity_lambda(cfg), run_variant(cfg))} | "
                   f"{cfg['rl']['ppo']['subjects_per_iter']} subjects/iteration, patience "
-                  f"{cfg['rl']['ppo']['patience']} ===")
+                  f"{cfg['rl']['ppo']['patience']}, PPO seed {ppo_seed(cfg)}, STOP warmup "
+                  f"{stop_warmup_iters(cfg)} iterations ===")
             try:
                 timer = StageTimer(agent_dir, device)
                 with timer.section('load_data'):
