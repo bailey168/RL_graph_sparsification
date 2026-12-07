@@ -69,6 +69,15 @@ rl:
   variant: null           # optional run tag for agent runs that differ in something other than λ: agent/final go to
                           # lam{λ}_{variant}/ (e.g. --set rl.variant=bs1024 rl.ppo.subjects_per_iter=1024 rl.ppo.patience=40
                           # for the PPO batch-size ablation, 2026-12-06). Letters, digits and '-'. null = lam{λ}/
+  agent_variant: null     # variant whose agent a run uses (null = rl.variant, 'main' = the main run): a final GNN
+                          # under another rule on an existing agent, e.g. --set rl.sparsity_lambda=0.06 rl.variant=median
+                          # rl.agent_variant=main rl.greedy_stop=median (agent lam0.06/agent, final lam0.06_median/final)
+  greedy_stop: threshold  # threshold | median: the greedy STOP rule (checkpoint, final masks, metrics), 2026-12-07.
+                          # threshold = STOP iff p_stop >= 0.5 (v1-v4; all-or-nothing when p_stop is flat). median =
+                          # STOP once P(stopped by t) = 1 − Π(1 − p_s) >= 0.5 (median of the policy's stopping time)
+  fixed_keep: null        # null = the agent learns when to STOP. A 5% level such as 0.8 = no STOP action: every subject
+                          # keeps exactly that fraction and only WHICH edges is learned (vs top-K at that level);
+                          # the STOP warmup is then off. Run as a variant, e.g. rl.fixed_keep=0.8 rl.variant=keep80
   gnn_tuning: fixed       # fixed | optuna: GATv2 for the reward predictor and the final GNN. fixed = one run with the
                           # model / training blocks below (no Optuna); optuna = one study per stage (optuna: block)
 

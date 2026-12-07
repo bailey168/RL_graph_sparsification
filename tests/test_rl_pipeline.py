@@ -185,15 +185,40 @@ def test_rl_pipeline_end_to_end(tmp_path):
     proc = run_stage(tmp_path, 'final_gnn.py', lam, 'rl.variant=v3z', '--max-epochs', '1', '--skip-if-keep-all')
     assert proc.returncode == 0 and 'agent keeps every edge' in proc.stdout, proc.stdout + proc.stderr
     assert not (base / 'lam0.02_v3z' / 'final' / 'metrics.json').exists()
+
+    # Fixed keep (rl.fixed_keep = 0.8, no STOP action): every subject keeps 168 of 210 edges; no STOP warmup
+    keep80 = ('rl.sparsity_lambda=0', 'rl.fixed_keep=0.8', 'rl.variant=keep80')
+    proc = run_stage(tmp_path, 'train_agent.py', *keep80, '--iterations', '2')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    fixed = json.loads((base / 'lam0_keep80' / 'agent' / 'metrics.json').read_text())
+    assert fixed['fixed_keep'] == 0.8 and fixed['stop_warmup_iters'] == 0 and fixed['best_iteration'] >= 1
+    assert fixed['val_keep_frac_mean'] == pytest.approx(0.8) and fixed['val_keep_frac_sd'] == 0.0
+    assert pd.read_csv(base / 'lam0_keep80' / 'agent' / 'log.csv')['keep_frac_mean'].to_numpy() == pytest.approx(0.8)
+    proc = run_stage(tmp_path, 'final_gnn.py', *keep80, '--max-epochs', '1', '--no-summary')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (np.load(base / 'lam0_keep80' / 'final' / 'stopped_masks_test.npy').sum(1) == 168).all()
+    assert json.loads((base / 'lam0_keep80' / 'final' / 'metrics.json').read_text())['fixed_keep'] == pytest.approx(0.8)
+
+    # Median greedy STOP rule on the existing lam0.02 agent: final GNN in lam0.02_median/final, no new agent
+    median = (lam, 'rl.variant=median', 'rl.agent_variant=main', 'rl.greedy_stop=median')
+    proc = run_stage(tmp_path, 'final_gnn.py', *median, '--max-epochs', '1', '--no-summary')
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    med = json.loads((base / 'lam0.02_median' / 'final' / 'metrics.json').read_text())
+    assert med['greedy_stop'] == 'median' and med['variant'] == 'median' and med['agent_variant'] is None
+    assert med['agent_minutes'] == pytest.approx(json.loads((agent / 'timing.json').read_text())['total_minutes'])
+    assert not (base / 'lam0.02_median' / 'agent').exists()
+
     cfg = load_config(os.path.join(ROOT, 'configs', 'rl.yaml'), [f'paths.output_dir={tmp_path / "out"}'])
-    assert agent_runs(cfg, 'FC21', 'GF') == [(0.0, None), (0.02, None), (0.02, 'bs8'), (0.02, 'v3z')]
+    assert agent_runs(cfg, 'FC21', 'GF') == [(0.0, None), (0.0, 'keep80'), (0.02, None), (0.02, 'bs8'),
+                                             (0.02, 'median'), (0.02, 'v3z')]
     assert lambda_runs(cfg, 'FC21', 'GF') == [0.0, 0.02]
 
     # Removal-order diagnostic on every finished agent, then the summary (agent tables and curves)
     proc = run_stage(tmp_path, 'diagnose_removal.py')
     assert proc.returncode == 0, proc.stdout + proc.stderr
     quality = pd.read_csv(summary / 'removal_quality_FC21_GF.csv')
-    orders = {'weak_fc_first', 'random', 'agent_lam0', 'agent_lam0.02', 'agent_lam0.02_bs8', 'agent_lam0.02_v3z'}
+    orders = {'weak_fc_first', 'random', 'agent_lam0', 'agent_lam0_keep80', 'agent_lam0.02', 'agent_lam0.02_bs8',
+              'agent_lam0.02_v3z'}   # lam0.02_median has no agent of its own
     assert set(quality['order']) == orders
     for (split, order), g in quality.groupby(['split', 'order']):
         assert g['level'].tolist() == list(range(21)), (split, order)
@@ -204,14 +229,35 @@ def test_rl_pipeline_end_to_end(tmp_path):
         assert quality[(quality['split'] == 'val') & (quality['level'] == level)]['mse'].nunique() == 1
     agent_rows = quality[quality['order'].str.startswith('agent_') & (quality['level'] < 20)]
     assert agent_rows['p_stop_mean'].between(0, 1).all()
+    p_fixed = quality[(quality['order'] == 'agent_lam0_keep80') & (quality['split'] == 'val')].set_index('level')
+    assert (p_fixed.loc[:3, 'p_stop_mean'] == 0).all() and (p_fixed.loc[4:19, 'p_stop_mean'] == 1).all()
     assert quality.loc[~quality['order'].str.startswith('agent_'), 'p_stop_mean'].isna().all()
     objective = pd.read_csv(summary / 'removal_objective_FC21_GF.csv')
-    assert len(objective) == 4 * 3 and set(objective['order']) == {'agent', 'weak_fc_first', 'random'}
+    assert len(objective) == 5 * 3 and set(objective['order']) == {'agent', 'weak_fc_first', 'random'}
+    assert set(objective['agent_greedy_stop']) == {'threshold'}
+    rules = pd.read_csv(summary / 'greedy_rules_FC21_GF.csv')
+    assert len(rules) == 5 * 2 * 2 and set(rules['rule']) == {'threshold', 'median'}
+    keep_all = objective.drop_duplicates('run').set_index('run')['val_keep_all_mse']
+    val_rules = rules[rules['split'] == 'val']
+    assert val_rules['gain_vs_keep_all'].to_numpy() == pytest.approx(
+        (val_rules['objective'] - val_rules['run'].map(keep_all)).to_numpy(), abs=1e-5)
+    r80 = rules[rules['run'] == 'lam0_keep80']
+    assert r80['keep_frac_mean'].to_numpy() == pytest.approx(0.8) and (r80['fixed_keep'] == 0.8).all()
+    v3z_rules = rules[rules['run'] == 'lam0.02_v3z']   # P(STOP) ≈ 0.999 at step 0: both rules keep everything
+    assert (v3z_rules['keep_all_frac'] == 1.0).all()
+    # The median rule on lam0.02 matches the median-rule final GNN's frozen-predictor result on val
+    m = rules[(rules['run'] == 'lam0.02') & (rules['rule'] == 'median') & (rules['split'] == 'val')].iloc[0]
+    assert m['keep_frac_mean'] == pytest.approx(med['predictor_val_keep_frac_mean'], abs=1e-6)
+    fk = pd.read_csv(summary / 'fixed_keep_FC21_GF.csv')
+    assert set(fk['run']) == {'lam0_keep80'} and len(fk) == 2 * 3 and (fk['level'] == 4).all()
+    assert fk['keep_frac'].to_numpy() == pytest.approx(0.8)
+    assert (fk.loc[fk['order'] == 'weak_fc_first', 'r2_minus_weak_fc_first'] == 0).all()
     assert (objective['val_gain_vs_keep_all'] <= 1e-9).all()   # level 0 (keep all) is always a candidate
     assert (summary / 'removal_quality_FC21_GF.png').exists()
     importance = pd.read_csv(summary / 'feature_importance_FC21_GF.csv')
     by_run = importance.groupby('run')['feature'].apply(list).to_dict()
-    assert by_run == {'lam0': FEATURES, 'lam0.02': FEATURES, 'lam0.02_bs8': FEATURES, 'lam0.02_v3z': ['z']}
+    assert by_run == {'lam0': FEATURES, 'lam0_keep80': FEATURES, 'lam0.02': FEATURES, 'lam0.02_bs8': FEATURES,
+                      'lam0.02_v3z': ['z']}
     assert importance['auc_drop'].to_numpy() == pytest.approx((importance['auc'] - importance['auc_permuted'])
                                                               .to_numpy())
     assert importance[['auc', 'auc_permuted']].notna().all().all()
@@ -226,23 +272,30 @@ def test_rl_pipeline_end_to_end(tmp_path):
                            f'paths.topk_results={tmp_path / "topk.csv"}'], capture_output=True, text=True, cwd=ROOT)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     runs = pd.read_csv(summary / 'agent_runs_FC21_GF.csv')
-    assert runs['run'].tolist() == ['lam0', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z']
+    assert runs['run'].tolist() == ['lam0', 'lam0_keep80', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z']
+    assert runs.set_index('run')['fixed_keep'].fillna(-1).to_dict() == {'lam0': -1, 'lam0_keep80': 0.8, 'lam0.02': -1,
+                                                                         'lam0.02_bs8': -1, 'lam0.02_v3z': -1}
+    assert set(runs['greedy_stop']) == {'threshold'}
     assert runs.set_index('run').loc['lam0.02_bs8', 'ppo_batch'] == 8
-    assert runs.set_index('run')['ppo_seed'].to_dict() == {'lam0': 0, 'lam0.02': 0, 'lam0.02_bs8': 1, 'lam0.02_v3z': 0}
+    assert runs.set_index('run')['ppo_seed'].to_dict() == {'lam0': 0, 'lam0_keep80': 0, 'lam0.02': 0, 'lam0.02_bs8': 1,
+                                                           'lam0.02_v3z': 0}
     assert runs.set_index('run')['edge_features'].to_dict()['lam0.02_v3z'] == 'z'
-    assert runs.set_index('run')['stop_warmup_iters'].to_dict() == {'lam0': 30, 'lam0.02': 1, 'lam0.02_bs8': 1,
-                                                                     'lam0.02_v3z': 0}
+    assert runs.set_index('run')['stop_warmup_iters'].to_dict() == {'lam0': 30, 'lam0_keep80': 0, 'lam0.02': 1,
+                                                                     'lam0.02_bs8': 1, 'lam0.02_v3z': 0}
     assert runs.set_index('run').loc['lam0.02', 'ppo_batch'] == 32   # from the agent's config.yaml snapshot
     assert (runs['episodes_k'] == runs['iterations_run'] * runs['ppo_batch'] / 1000).all()
     assert (summary / 'agent_runs_FC21_GF.png').exists() and (summary / 'agent_curves_FC21_GF.png').exists()
     curves = pd.read_csv(summary / 'agent_curves_FC21_GF.csv')
-    assert set(curves['run']) == {'lam0', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z'}
+    assert set(curves['run']) == {'lam0', 'lam0_keep80', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z'}
     assert {'p_stop_t0', 'val_objective', 'episodes_k'} <= set(curves.columns)
-    assert sorted(pd.read_csv(summary / 'rl_results.csv')['sparsity_lambda']) == [0.0, 0.02]   # no final for bs8
+    rl_results = pd.read_csv(summary / 'rl_results.csv').fillna({'variant': ''})
+    assert sorted(zip(rl_results['sparsity_lambda'], rl_results['variant'])) == [
+        (0.0, ''), (0.0, 'keep80'), (0.02, ''), (0.02, 'median')]   # no final for bs8 / v3z
     assert 'lam0.02_bs8' in set(pd.read_csv(summary / 'timing.csv').fillna('')
                                 .apply(lambda r: run_tag(r['sparsity_lambda'], r['variant'] or None), axis=1))
     files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
-    for f in ('removal_quality_FC21_GF.csv', 'removal_objective_FC21_GF.csv', 'agent_runs_FC21_GF.csv',
+    for f in ('removal_quality_FC21_GF.csv', 'removal_objective_FC21_GF.csv', 'greedy_rules_FC21_GF.csv',
+              'fixed_keep_FC21_GF.csv', 'agent_runs_FC21_GF.csv',
               'agent_curves_FC21_GF.csv', 'feature_importance_FC21_GF.csv'):
         assert f'summary/{f}' in files, files
     for f in files:

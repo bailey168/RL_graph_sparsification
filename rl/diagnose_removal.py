@@ -16,6 +16,12 @@ Writes to {output_dir}/summary/ (then the aggregate-only export into the repo, c
                                       on val by objective = MSE − λ·(1 − keep), with its val and test objective, next to
                                       the agent's own greedy result (its removal order + its STOP) and keep-all
   removal_quality_{FC}_{TEST}.png     R² vs keep % per order (val, test) and the agents' P(STOP) along the path
+  greedy_rules_{FC}_{TEST}.csv        per agent run, greedy STOP rule (threshold | median, rl.greedy_stop) and split:
+                                      the agent's own greedy result (its order + its STOP under that rule): objective,
+                                      gain vs keep-all, R², keep mean / SD and the fraction of subjects at 0% / 100%.
+                                      Re-scores existing agents under the median rule without retraining
+  fixed_keep_{FC}_{TEST}.csv          per fixed-keep agent (rl.fixed_keep), split and order: R² and MSE at the agent's
+                                      own keep level, next to weakest-|FC|-first and random at the same level
   feature_importance_{FC}_{TEST}.csv  per agent run and policy edge feature (z / sign / abs, rl.policy.edge_features):
                                       the forced removal path on val with that feature permuted across edges within
                                       each subject. auc = mean val R² over levels 1..n-1 of the path (higher = better
@@ -27,6 +33,7 @@ Uses the shared reward predictor and the saved agents only (no training): minute
 Example:
     python rl/diagnose_removal.py --tests GF
 """
+import json
 import os
 import sys
 import traceback
@@ -46,6 +53,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.export_results import auto_export
 from rl.env import PruningEnv
 from rl.masking import removal_schedule, topk_masks
+from rl.policy import GREEDY_STOP_RULES
 from rl.ppo import greedy_metrics, run_greedy
 from rl.predictor import raw_fc_magnitude
 from rl.setup import agent_runs, base_parser, get_device, load_cli_config, load_rl_data, run_tag, stage_dir
@@ -104,14 +112,25 @@ def score_path(path, predictor, subjects, data, y_pre, keys):
     return rows
 
 
+def agent_stop_rule(agent_dir):
+    """The greedy STOP rule an agent was trained and checkpointed with (from its metrics.json; threshold before
+    2026-12-07)."""
+    path = os.path.join(agent_dir, 'metrics.json')
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f).get('greedy_stop') or 'threshold'
+    return 'threshold'
+
+
 def removal_quality(cfg, fc_type, test, data, predictor, runs, device):
-    """Rows of removal_quality_*.csv for every split and order, plus the agents' greedy val/test metrics."""
+    """Rows of removal_quality_*.csv for every split and order, the agents' greedy val/test metrics under every greedy
+    STOP rule ({(run, split, rule): metrics}) and each run's fixed keep level ({run: level or None})."""
     n_steps = cfg['rl']['n_steps']
     schedule = removal_schedule(data.num_edges, n_steps)
     batch_size = cfg['rl']['ppo']['eval_batch_size']
     y_pre = data.preprocessors['y']
     base = {'fc': fc_type, 'test': test}
-    rows, greedy = [], {}
+    rows, greedy, fixed_levels = [], {}, {}
     with torch.no_grad():
         for split in SPLIT_NAMES:
             subjects = data.sets[split]
@@ -125,17 +144,59 @@ def removal_quality(cfg, fc_type, test, data, predictor, runs, device):
             policy = load_agent(cfg, data, agent_dir, device)
             env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
             tag = run_tag(lam, variant)
+            fixed_levels[tag] = policy.fixed_stop_step
             for split in SPLIT_NAMES:
                 subjects = data.sets[split]
                 keys = {**base, 'split': split, 'order': f'agent_{tag}', 'run': tag, 'sparsity_lambda': lam,
                         'variant': variant or ''}
                 rows += score_path(agent_masks(policy, subjects, schedule, batch_size), predictor, subjects, data,
                                    y_pre, keys)
-                greedy[(tag, split)] = greedy_metrics(run_greedy(policy, env, subjects, batch_size), subjects, y_pre,
-                                                      data.num_edges, '', lam)
+                for rule in GREEDY_STOP_RULES:
+                    greedy[(tag, split, rule)] = greedy_metrics(run_greedy(policy, env, subjects, batch_size, rule),
+                                                                subjects, y_pre, data.num_edges, '', lam)
             del policy
             free_memory()
-    return pd.DataFrame(rows), greedy
+    return pd.DataFrame(rows), greedy, fixed_levels
+
+
+def greedy_rules(greedy, runs, fixed_levels, n_steps):
+    """Rows of greedy_rules_*.csv: each agent's greedy result per STOP rule and split, relative to keep-all."""
+    rows = []
+    for lam, variant in runs:
+        tag = run_tag(lam, variant)
+        level = fixed_levels.get(tag)
+        for rule in GREEDY_STOP_RULES:
+            for split in SPLIT_NAMES:
+                g = greedy[(tag, split, rule)]
+                rows.append({'run': tag, 'sparsity_lambda': lam, 'variant': variant or '',
+                             'fixed_keep': np.nan if level is None else 1 - level / n_steps, 'rule': rule,
+                             'split': split, 'objective': g['objective'], 'gain_vs_keep_all': g['objective'] - g['mse_full'],
+                             'mse': g['mse'], 'r2': g['r2'], 'r2_full': g['r2_full'],
+                             'keep_frac_mean': g['keep_frac_mean'], 'keep_frac_sd': g['keep_frac_sd'],
+                             'keep0_frac': g['keep0_frac'], 'keep_all_frac': g['keep_all_frac'],
+                             'stop_step_mean': g['stop_step_mean']})
+    return pd.DataFrame(rows)
+
+
+def fixed_keep_comparison(quality, runs, fixed_levels):
+    """Rows of fixed_keep_*.csv: each fixed-keep agent at its own level vs weakest-|FC|-first and random there."""
+    rows = []
+    for lam, variant in runs:
+        tag = run_tag(lam, variant)
+        level = fixed_levels.get(tag)
+        if level is None:
+            continue
+        for split in SPLIT_NAMES:
+            at = quality[(quality['split'] == split) & (quality['level'] == level)].set_index('order')
+            ref = at.loc['weak_fc_first']
+            for order in (f'agent_{tag}',) + BASELINES:
+                r = at.loc[order]
+                rows.append({'run': tag, 'sparsity_lambda': lam, 'variant': variant or '', 'split': split,
+                             'order': 'agent' if order.startswith('agent_') else order, 'level': level,
+                             'keep_frac': r['keep_frac'], 'r2': r['r2'], 'mse': r['mse'], 'delta_mse': r['delta_mse'],
+                             'r2_minus_weak_fc_first': r['r2'] - ref['r2'],
+                             'mse_minus_weak_fc_first': r['mse'] - ref['mse']})
+    return pd.DataFrame(rows)
 
 
 def path_summary(policy, predictor, subjects, data, schedule, batch_size, edge_inputs):
@@ -173,12 +234,14 @@ def feature_importance(cfg, fc_type, test, data, predictor, runs, device):
     return pd.DataFrame(rows)
 
 
-def removal_objective(quality, greedy, runs):
+def removal_objective(quality, greedy, runs, rules):
     """Per agent run and order: the single keep level (for everyone) with the lowest val objective MSE − λ·(1 − keep),
-    its val/test objective, and the agent's own greedy result, all relative to keeping every edge (< 0 = better)."""
+    its val/test objective, and the agent's own greedy result (under its own greedy STOP rule, rules[run]), all relative
+    to keeping every edge (< 0 = better)."""
     rows = []
     for lam, variant in runs:
         tag = run_tag(lam, variant)
+        rule = rules[tag]
         for order in (f'agent_{tag}',) + BASELINES:
             q = {split: quality[(quality['order'] == order) & (quality['split'] == split)].sort_values('level')
                  for split in SPLIT_NAMES}
@@ -187,7 +250,7 @@ def removal_objective(quality, greedy, runs):
             obj = {split: q[split]['mse'].to_numpy() - lam * (1 - q[split]['keep_frac'].to_numpy())
                    for split in SPLIT_NAMES}
             best = int(np.argmin(obj['val']))
-            g_val, g_test = greedy[(tag, 'val')], greedy[(tag, 'test')]
+            g_val, g_test = greedy[(tag, 'val', rule)], greedy[(tag, 'test', rule)]
             rows.append({
                 'run': tag, 'sparsity_lambda': lam, 'variant': variant or '',
                 'order': 'agent' if order.startswith('agent_') else order,
@@ -196,7 +259,7 @@ def removal_objective(quality, greedy, runs):
                 'val_keep_all_mse': float(obj['val'][0]), 'test_keep_all_mse': float(obj['test'][0]),
                 'val_gain_vs_keep_all': float(obj['val'][best] - obj['val'][0]),
                 'test_gain_vs_keep_all': float(obj['test'][best] - obj['test'][0]),
-                'agent_greedy_val_objective': g_val['objective'], 'agent_greedy_val_keep': g_val['keep_frac_mean'],
+                'agent_greedy_stop': rule, 'agent_greedy_val_objective': g_val['objective'], 'agent_greedy_val_keep': g_val['keep_frac_mean'],
                 'agent_greedy_val_gain_vs_keep_all': g_val['objective'] - g_val['mse_full'],
                 'agent_greedy_test_gain_vs_keep_all': g_test['objective'] - g_test['mse_full'],
             })
@@ -250,8 +313,11 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     print(f"[{fc_type}|{test}] Agents: {', '.join(run_tag(*r) for r in runs)}")
     data = load_rl_data(cfg, test, fc_type, device, max_subjects, save=False)
     predictor = load_frozen_predictor(cfg, fc_type, test, data, device)
-    quality, greedy = removal_quality(cfg, fc_type, test, data, predictor, runs, device)
-    objective = removal_objective(quality, greedy, runs)
+    quality, greedy, fixed_levels = removal_quality(cfg, fc_type, test, data, predictor, runs, device)
+    rules = {run_tag(*r): agent_stop_rule(stage_dir(cfg, fc_type, test, 'agent', *r)) for r in runs}
+    objective = removal_objective(quality, greedy, runs, rules)
+    by_rule = greedy_rules(greedy, runs, fixed_levels, cfg['rl']['n_steps'])
+    fixed = fixed_keep_comparison(quality, runs, fixed_levels)
     importance = feature_importance(cfg, fc_type, test, data, predictor, runs, device)
 
     out_dir = os.path.join(cfg['paths']['output_dir'], 'summary')
@@ -259,6 +325,12 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     tag = f'{fc_type}_{test}'
     quality.to_csv(os.path.join(out_dir, f'removal_quality_{tag}.csv'), index=False)
     objective.to_csv(os.path.join(out_dir, f'removal_objective_{tag}.csv'), index=False)
+    by_rule.to_csv(os.path.join(out_dir, f'greedy_rules_{tag}.csv'), index=False)
+    fixed_path = os.path.join(out_dir, f'fixed_keep_{tag}.csv')
+    if len(fixed):
+        fixed.to_csv(fixed_path, index=False)
+    elif os.path.exists(fixed_path):
+        os.remove(fixed_path)   # no fixed-keep agents any more: don't leave a stale table
     importance.to_csv(os.path.join(out_dir, f'feature_importance_{tag}.csv'), index=False)
     plot_quality(quality, f'{fc_type} | {test}: which edges does the agent remove?',
                  os.path.join(out_dir, f'removal_quality_{tag}.png'))
@@ -269,12 +341,19 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     print(val.iloc[::2].round(4).to_string())
     print(objective[['run', 'order', 'best_keep_frac', 'val_gain_vs_keep_all', 'test_gain_vs_keep_all',
                      'agent_greedy_val_keep', 'agent_greedy_val_gain_vs_keep_all']].round(4).to_string(index=False))
+    print("Greedy result per STOP rule (val; gain < 0 = better than keeping every edge):")
+    print(by_rule[by_rule['split'] == 'val'][['run', 'rule', 'gain_vs_keep_all', 'r2', 'keep_frac_mean', 'keep_frac_sd',
+                                               'keep0_frac', 'keep_all_frac']].round(4).to_string(index=False))
+    if len(fixed):
+        print("Fixed-keep agents at their own level (R² minus weakest-|FC|-first at that level):")
+        print(fixed[['run', 'split', 'order', 'keep_frac', 'r2', 'r2_minus_weak_fc_first']].round(4)
+              .to_string(index=False))
     print("Feature permutation (val forced-path AUC = mean R² over keep levels; drop > 0: the agent uses it):")
     print(importance[['run', 'feature', 'auc', 'auc_permuted', 'auc_drop', 'p_stop0', 'p_stop0_permuted']]
           .round(4).to_string(index=False))
     del predictor, data
     free_memory()
-    return quality, objective, importance
+    return quality, objective, importance, by_rule, fixed
 
 
 def main():

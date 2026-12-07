@@ -137,9 +137,10 @@ def ppo_update(policy, optimizer, rollout, subjects, ppo_cfg, generator=None):
 
 
 @torch.no_grad()
-def run_greedy(policy, env, subjects, batch_size=2048):
+def run_greedy(policy, env, subjects, batch_size=2048, stop_rule='threshold'):
     """Greedy episodes for every subject. Returns CPU tensors: final mask (n, E), removal_step (n, E) int8 (-1 = kept),
-    stop_step (n,), pred0/pred (scaled predictions on the full and the stopped graph), err0/err."""
+    stop_step (n,), pred0/pred (scaled predictions on the full and the stopped graph), err0/err.
+    stop_rule: rl.greedy_stop, 'threshold' (p_stop >= 0.5) or 'median' (see ActorCritic.greedy_action)."""
     policy.eval()
     keys = ('mask', 'removal_step', 'stop_step', 'pred0', 'pred', 'err0', 'err')
     out = {k: [] for k in keys}
@@ -147,12 +148,13 @@ def run_greedy(policy, env, subjects, batch_size=2048):
         sub = subjects.subset(torch.arange(start, min(start + batch_size, len(subjects)), device=subjects.y.device))
         env.reset(sub)
         B, E = len(sub), env.data.num_edges
+        log_surv = torch.zeros(B, device=sub.y.device)
         for k in range(env.n_steps):
             rows = (~env.done).nonzero(as_tuple=True)[0]
             if rows.numel() == 0:
                 break
-            stop, order, _, _ = policy.act(sub.edge_vals[rows], env.mask[rows], k, sub.demo[rows], env.n_remove,
-                                           greedy=True, with_value=False)
+            stop, order, log_surv[rows] = policy.greedy_action(sub.edge_vals[rows], env.mask[rows], k, sub.demo[rows],
+                                                               env.n_remove, log_surv[rows], stop_rule)
             stop_all = torch.zeros(B, dtype=torch.bool, device=sub.y.device)
             stop_all[rows] = stop
             remove = torch.zeros(B, E, dtype=torch.bool, device=sub.y.device)
@@ -177,4 +179,6 @@ def greedy_metrics(result, subjects, y_pre, num_edges, prefix, sparsity_lambda=0
             **original_scale_metrics(y, result['pred'], y_pre, prefix),
             f'{prefix}r2_full': original_scale_metrics(y, result['pred0'], y_pre)['r2'],
             f'{prefix}keep_frac_mean': keep.mean().item(), f'{prefix}keep_frac_sd': keep.std().item() if len(keep) > 1 else 0.0,
+            f'{prefix}keep0_frac': (keep == 0).float().mean().item(),          # subjects pruned to 0 edges
+            f'{prefix}keep_all_frac': (keep == 1).float().mean().item(),       # subjects keeping every edge
             f'{prefix}stop_step_mean': result['stop_step'].float().mean().item()}

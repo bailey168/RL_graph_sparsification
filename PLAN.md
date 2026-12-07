@@ -341,7 +341,9 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] PPO batch-size ablation (agent only, λ 0.02 / 0.04 × batch 1024 / 2048): no benefit, keep 4096 (see "Results (2026-12-06, round 2)")
 - [x] `rl/diagnose_removal.py` on all v3 + ablation agents: the agent's removal order is at random or worse; P(STOP) is flat along the path
 - [x] RL v4 code (2026-12-07): policy edge features z + sign + |FC| (no prior), STOP warmup, `rl.ppo.seed`, `final_gnn.py --skip-if-keep-all`, feature-permutation check in the diagnostic, output_dir `rl_ppo_v4`. 163 fast tests pass
-- [ ] RL v4 on the cluster (commands in "Change (2026-12-06, round 2)"): λ 0.02 / 0.04 / 0.08 with final GNNs; λ 0 control and λ 0.01 / 0.06 agents (final GNN only if they prune); 2nd PPO seed at λ 0.04; diagnostic + summary
+- [x] RL v4 on the cluster: λ 0 / 0.01 / 0.02 / 0.04 (+ PPO seed 1) / 0.06 / 0.08 agents, final GNNs for λ 0.02–0.08, diagnostic + summary (2026-12-07). See "Results (2026-12-07): RL v4"
+- [x] Greedy STOP rule `rl.greedy_stop: median`, `rl.fixed_keep`, `rl.agent_variant`, per-rule and fixed-keep diagnostic tables (2026-12-07; the two switches ported by hand from the `rl-variant-sweep` branch). See "Change (2026-12-07)"
+- [ ] On the cluster (commands in "Change (2026-12-07)"): (A) diagnostic re-scores the v4 agents under both rules; (B) z-only + warmup ablation at λ 0.04, PPO seeds 0 / 1; (C) fixed-keep agents at 80 / 60 / 40% (λ 0) with final GNNs; then median-rule final GNNs where the median rule helps
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -642,3 +644,83 @@ Estimated 6–9 h typical (agents 0.4–1.8 h each depending on pruning depth, ~
 Success: v4 removal curves above random (ideally ≥ weakest-|FC|-first); greedy objective beats the best fixed
 weakest-|FC|-first level (−0.0088 at λ 0.04, −0.0018 at 0.02); P(STOP) varies along the path; the feature-importance
 table shows which of z / sign / |FC| the agent uses.
+
+## Results (2026-12-07): RL v4 (`code_outputs/rl_ppo_v4/`)
+Frozen reward predictor (v3, copied): val R² 0.091 full / 0.028 empty. Forced-path AUC = mean val R² over keep levels
+5–95% with STOP ignored (`removal_quality`): weakest-|FC|-first 0.0706, random 0.0626.
+
+| run | AUC | greedy val keep | greedy val gain vs keep-all | final GNN test R² |
+|---|---|---|---|---|
+| λ 0 | 0.0670 | 1.00 | 0 | (keep all) |
+| λ 0.01 | 0.0604 | 1.00 | 0 | (keep all) |
+| λ 0.02 | 0.0515 | 1.00 | 0 | 0.096 |
+| λ 0.04 | **0.0706** | 0.89 ± 0.29 | −0.0014 (test +0.0025) | 0.084 |
+| λ 0.04, PPO seed 1 | 0.0669 | 0.97 ± 0.16 | −0.0005 | – |
+| λ 0.06 | 0.0482 | 0.04 | +0.0009 | 0.029 |
+| λ 0.08 | 0.0374 | 0.00 | −0.018 (weakest-|FC|-first at 40%: −0.029) | 0.031 |
+
+Top-K v2 test R²: 0.098 (keep 1.0), 0.093 (0.8), 0.087 (0.6), 0.085 (0.4). **RL still does not beat top-K.**
+- **The remover improved.** Every v3 agent was at or below random (AUC 0.048–0.062). In v4, 3 of 7 are above random and
+  λ 0.04 matches weakest-|FC|-first on average (better at keep 10–20%, worse at 40–60%). Large run-to-run spread
+  (λ 0.04 seeds 0 / 1: 0.0706 / 0.0669; λ 0.02: 0.0515).
+- **FC features.** Permuting `abs` drops the AUC by 0.011 (λ 0) and 0.007 (λ 0.04), i.e. to random or below; `z` and
+  `sign` ≈ 0. In four agents permuting `z` *raises* the AUC (z used harmfully). The STOP warmup changed at the same time,
+  so the z-only + warmup ablation (B) is needed to attribute the gain. Kept as the default (user decision): no
+  deployment cost, since the policy recovers raw FC from z with the train edge scaler, which the predictor needs anyway.
+- **STOP is the bottleneck.** P(STOP) is flat along the forced path (< 0.04 change from 100% to 5% keep) and does not
+  move when any edge feature is permuted: the STOP head ignores the graph. The λ 0.04 agent's own order at a fixed 60%
+  keep would give −0.0063 (weakest-|FC|-first −0.0088), but its greedy STOP gives −0.0014.
+- **The threshold greedy rule does not match the trained policy.** During training the sampled policy keeps ~80% (λ 0.06)
+  and ~55% (λ 0.08); the greedy rule (STOP iff p ≥ 0.5) keeps 4% and 0%, because p ≈ 0.2 / 0.06 never reaches 0.5. At
+  λ 0.04 (p ≈ 0.63) it is all-or-nothing again (8% of test subjects at 0 edges, 84% at 100%). The same rule picks the
+  checkpoint and builds the final-GNN graphs.
+- After the warmup, P(STOP) at step 0 rises within ~20 iterations (λ 0: 0.05 → 0.59 at iteration 51 → 0.95); λ ≤ 0.02
+  agents are checkpointed at iterations 50–70.
+- For the write-up: the agent can't see y, and the frozen predictor is trained to use every edge, so in expectation
+  removing edges can only raise its error. The attainable claim is "same R² with fewer edges / better than top-K at
+  equal keep", not a better R² than the full graph under the frozen predictor.
+
+**The `rl-variant-sweep` branch** (1 commit, based on 3249c8a, before v3/v4). Ported by hand: the median rule and fixed
+keep. Not ported: the 19-variant sweep (tunes v3 at λ 0.02, where every agent keeps all edges) and `action_sizes` (step
+size is not the bottleneck). Not merged: main has changed `rl/policy.py`, `ppo.py`, `train_agent.py` and `setup.py` since.
+
+## Change (2026-12-07): median greedy STOP rule, fixed keep, z-only ablation (user decisions: A + B + C, keep 80% added)
+| Key | Default | Effect |
+|---|---|---|
+| `rl.greedy_stop` | `threshold` | `median`: STOP once P(stopped by t) = 1 − Π_{s≤t}(1 − p_s) ≥ 0.5 along the greedy path (the median of the policy's stopping time; same as threshold at step 0). Used by `run_greedy` in agent evals / checkpoint, final metrics, `final_gnn.py` masks |
+| `rl.fixed_keep` | `null` | A 5% level, e.g. 0.8: no STOP action. The STOP logit is forced to ∓1e9 before / at step s = (1 − keep)·n_steps (no gradient), so sampling, log-probs (STOP terms exactly 0), H(STOP) = 0 and both greedy rules are exact without separate code paths; removal entropy is dropped at the forced STOP state. The STOP warmup is off. Only which edges is learned |
+| `rl.agent_variant` | `null` (= `rl.variant`) | The variant whose agent a run uses (`main` = the main run): a median-rule final GNN on an existing agent goes to `lam{λ}_median/final`, reading `lam{λ}/agent` |
+
+- With the defaults, results are unchanged: `greedy_action('threshold')` equals the old `act(greedy=True)` (tested).
+- `load_agent` rebuilds an agent from its own saved `rl` block (policy, n_steps, fixed keep): `saved_rl_cfg` replaces
+  `saved_policy_cfg`.
+- `greedy_metrics` gains `keep0_frac` / `keep_all_frac` (subjects at 0% / 100%). Agent and final metrics record
+  `greedy_stop` and `fixed_keep` (final also `agent_variant`); `agent_runs_*` shows them.
+- `--skip-if-keep-all` only skips when the agent's metrics used the same rule.
+- `rl/diagnose_removal.py` scores every agent under **both** rules, without retraining: `greedy_rules_{FC}_{TEST}.csv`
+  (run × rule × split: objective, gain vs keep-all, R², keep mean / SD, fraction at 0% / 100%), and
+  `fixed_keep_{FC}_{TEST}.csv` (each fixed-keep agent at its own level vs weakest-|FC|-first and random there).
+  `removal_objective` uses each agent's own rule (`agent_greedy_stop` column).
+- `rl/summarize.py`: fixed-keep runs are separate points on `rl_vs_topk` (not part of the λ curve).
+- Variant names are letters, digits and `-` (no `.` or `_`): `keep80`, `zonly-s1`.
+
+Cluster commands (tmux, repo folder; output dir stays `rl_ppo_v4`, predictor shared):
+```bash
+# A. both greedy rules on the existing v4 agents (no training): greedy_rules_FC55_GF.csv
+python rl/diagnose_removal.py --tests GF
+# B. z-only + warmup at λ 0.04, PPO seeds 0 and 1 (agents only)
+python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0.04 'rl.policy.edge_features=[z]' rl.variant=zonly
+python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0.04 'rl.policy.edge_features=[z]' rl.ppo.seed=1 rl.variant=zonly-s1
+# C. fixed keep 80 / 60 / 40% at λ 0 (λ only adds a constant there), with final GNNs
+for k in 80 60 40; do
+  python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0 rl.fixed_keep=0.$k rl.variant=keep$k && \
+  python rl/final_gnn.py   --tests GF --set rl.sparsity_lambda=0 rl.fixed_keep=0.$k rl.variant=keep$k --no-summary
+done
+python rl/diagnose_removal.py --tests GF && python rl/summarize.py
+# A, follow-up: a median-rule final GNN for each λ whose median row in greedy_rules beats its threshold row, e.g.
+python rl/final_gnn.py --tests GF --set rl.sparsity_lambda=0.06 rl.variant=median rl.agent_variant=main rl.greedy_stop=median
+```
+Read-outs: (A) `greedy_rules` median vs threshold gain per λ; (B) `feature_importance` / `removal_quality` AUC of
+`lam0.04_zonly*` vs v4 λ 0.04 (0.0706 / 0.0669) and v3 (0.0591); (C) `fixed_keep` R² minus weakest-|FC|-first at each
+level (frozen predictor) and the final GNNs vs top-K v2 at 0.8 / 0.6 / 0.4 (0.093 / 0.087 / 0.085) on `rl_vs_topk`.
+

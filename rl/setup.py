@@ -18,6 +18,7 @@ import torch
 from common.config import load_config
 from common.data import SPLITS, extract_arrays, load_subject_table, make_split, prepare_splits
 from rl.masking import SubjectTensors
+from rl.policy import GREEDY_STOP_RULES
 
 RL_SPLITS = SPLITS + ('train_pred', 'train_agent')
 STAGES = ('predictor', 'agent', 'final')
@@ -84,6 +85,38 @@ def run_variant(cfg):
     return variant
 
 
+def agent_variant(cfg):
+    """rl.agent_variant: the variant whose agent this run uses (null = rl.variant, 'main' = the main run). Lets a
+    final GNN in lam{λ}_{variant}/ use an agent trained in another run directory, e.g. the median STOP rule on the
+    existing lam0.06 agent: --set rl.variant=median rl.agent_variant=main rl.greedy_stop=median."""
+    value = cfg['rl'].get('agent_variant')
+    if value in (None, ''):
+        return run_variant(cfg)
+    if str(value) == 'main':
+        return None
+    return run_variant({'rl': {'variant': value}})
+
+
+def greedy_stop_rule(rl_cfg):
+    """rl.greedy_stop: 'threshold' (default, v1-v4) or 'median' (rl/policy.py ActorCritic.greedy_action)."""
+    rule = rl_cfg.get('greedy_stop') or 'threshold'
+    if rule not in GREEDY_STOP_RULES:
+        raise ValueError(f"rl.greedy_stop must be one of {GREEDY_STOP_RULES}, got {rule!r}")
+    return rule
+
+
+def fixed_stop_step(rl_cfg):
+    """rl.fixed_keep (null = the agent learns when to STOP) as removal steps s: keep level 1 − s/n_steps (5% levels)."""
+    keep = rl_cfg.get('fixed_keep')
+    if keep is None:
+        return None
+    n = rl_cfg['n_steps']
+    s = round((1 - float(keep)) * n)
+    if abs((1 - float(keep)) * n - s) > 1e-6 or not 0 < s < n:
+        raise ValueError(f"rl.fixed_keep={keep} must be a schedule level strictly between 0 and 1 (a multiple of 1/{n})")
+    return s
+
+
 def lambda_tag(value):
     """Directory name for one sparsity_lambda: lam0, lam0.005, lam0.02, ..."""
     return f'lam{float(value):g}'
@@ -97,14 +130,15 @@ def run_tag(lam, variant=None):
 def stage_dir(cfg, fc_type, test, stage=None, lam=None, variant=None):
     """{output_dir}/{FC}/{TEST}[/predictor | /{run}/agent | /{run}/final], run = lam{λ}[_{variant}].
 
-    With lam=None the run comes from the config (rl.sparsity_lambda and rl.variant); an explicit lam names a run
-    together with variant (None = the main run)."""
+    With lam=None the run comes from the config (rl.sparsity_lambda and rl.variant; for the agent stage
+    rl.agent_variant, if set); an explicit lam names a run together with variant (None = the main run)."""
     path = os.path.join(cfg['paths']['output_dir'], fc_type, test)
     if stage is None:
         return path
     if stage in LAMBDA_STAGES:
         if lam is None:
-            lam, variant = sparsity_lambda(cfg), run_variant(cfg)
+            lam = sparsity_lambda(cfg)
+            variant = agent_variant(cfg) if stage == 'agent' else run_variant(cfg)
         path = os.path.join(path, run_tag(lam, variant))
     return os.path.join(path, stage)
 

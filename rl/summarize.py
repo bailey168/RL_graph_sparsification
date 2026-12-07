@@ -24,7 +24,9 @@ e.g. lam0.04_bs1024 for the PPO batch-size ablation); {run}/agent/ and, once tra
   timing.csv                           minutes per FC × test × run × stage × component (from each stage's timing.json),
                                        a 'total' row per stage and a pipeline/total row (the whole run's compute time;
                                        the shared predictor is counted in every run's pipeline total)
-rl/diagnose_removal.py adds removal_quality_* / removal_objective_* files to the same folder.
+rl/diagnose_removal.py adds removal_quality_* / removal_objective_* / greedy_rules_* / fixed_keep_* /
+feature_importance_* files to the same folder. Fixed-keep runs (rl.fixed_keep) and median-rule runs (rl.greedy_stop) are
+ordinary runs here (their variant tag, e.g. lam0_keep80, lam0.06_median); agent_runs_* has fixed_keep / greedy_stop.
 Then copies the aggregate files (no per-subject rows) into the repo, see common/export_results.py.
 
 Example:
@@ -112,15 +114,21 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
         if len(ref):
             ax.plot(ref['keep_frac'] * 100, ref['r2'], ':', color='grey', label='top-|FC| + frozen reward predictor')
     runs = runs.sort_values('test_keep_frac_mean')
-    x, xerr = runs['test_keep_frac_mean'] * 100, runs['test_keep_frac_sd'] * 100
-    ax.errorbar(x, runs['test_r2'], xerr=xerr, fmt='*-', ms=12, color='crimson', capsize=4,
-                label='RL agent + final GATv2')
-    ax.errorbar(x, runs['predictor_test_r2'], xerr=xerr, fmt='o--', mfc='none', color='crimson', capsize=4,
-                alpha=0.7, label='RL agent + frozen reward predictor')
-    variants = runs['variant'] if 'variant' in runs else [None] * len(runs)
-    for xi, yi, lam, variant in zip(x, runs['test_r2'], runs['sparsity_lambda'], variants):
-        ax.annotate(run_label(lam, variant), (xi, yi), textcoords='offset points', xytext=(4, 6), fontsize=7,
-                    color='crimson')
+    fixed = runs['fixed_keep'].notna() if 'fixed_keep' in runs else pd.Series(False, index=runs.index)
+    # learned-STOP runs form the λ curve; fixed-keep runs (rl.fixed_keep: only which edges is learned) are single points
+    for sub, color, line, name in ((runs[~fixed], 'crimson', '-', 'RL agent'),
+                                   (runs[fixed], 'darkorange', 'none', 'RL fixed keep')):
+        if not len(sub):
+            continue
+        x, xerr = sub['test_keep_frac_mean'] * 100, sub['test_keep_frac_sd'] * 100
+        ax.errorbar(x, sub['test_r2'], xerr=xerr, marker='*', ls=line, ms=12, color=color, capsize=4,
+                    label=f'{name} + final GATv2')
+        ax.errorbar(x, sub['predictor_test_r2'], xerr=xerr, marker='o', ls='--' if line == '-' else 'none', mfc='none',
+                    color=color, capsize=4, alpha=0.7, label=f'{name} + frozen reward predictor')
+        variants = sub['variant'] if 'variant' in sub else [None] * len(sub)
+        for xi, yi, lam, variant in zip(x, sub['test_r2'], sub['sparsity_lambda'], variants):
+            ax.annotate(run_label(lam, variant), (xi, yi), textcoords='offset points', xytext=(4, 6), fontsize=7,
+                        color=color)
     ax.set_xlabel('Edges kept (%)  [RL: mean ± SD across test subjects]')
     ax.set_ylabel('Test R²')
     ax.set_title(f'{fc_type} | {test}')
@@ -280,8 +288,9 @@ def agent_config(agent_dir, cfg):
 
 
 AGENT_TABLE_METRICS = ['val_objective', 'val_mse', 'val_mse_full', 'val_r2', 'val_r2_full', 'val_keep_frac_mean',
-                       'val_keep_frac_sd', 'test_objective', 'test_mse', 'test_r2', 'test_r2_full',
-                       'test_keep_frac_mean', 'test_keep_frac_sd']
+                       'val_keep_frac_sd', 'val_keep0_frac', 'val_keep_all_frac', 'test_objective', 'test_mse',
+                       'test_r2', 'test_r2_full', 'test_keep_frac_mean', 'test_keep_frac_sd', 'test_keep0_frac',
+                       'test_keep_all_frac']
 AGENT_TIME_COMPONENTS = ('ppo_rollout', 'ppo_update', 'ppo_eval', 'total')
 
 
@@ -310,6 +319,8 @@ def agent_table(cfg, fc_type, test, out_dir):
                      'stop_warmup_iters': m.get('stop_warmup_iters', ppo.get('stop_warmup_iters') or 0),
                      'edge_features': m.get('edge_features', '+'.join((rl.get('policy') or {}).get('edge_features')
                                                                       or ['z'])),
+                     'fixed_keep': m.get('fixed_keep', rl.get('fixed_keep')),
+                     'greedy_stop': m.get('greedy_stop') or 'threshold',
                      'eval_every': ppo['eval_every'], 'iterations_run': iterations,
                      'best_iteration': m['best_iteration'], 'episodes_k': episodes_k,
                      'best_episodes_k': m['best_iteration'] * batch / 1000,

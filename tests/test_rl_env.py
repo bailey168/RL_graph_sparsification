@@ -150,6 +150,36 @@ def test_rollout_and_update_run():
     assert (res['mask'].sum(1) == torch.tensor([removal_schedule(data.num_edges)[s] for s in res['stop_step']])).all()
 
 
+def test_fixed_keep_rollouts_and_learning():
+    """rl.fixed_keep: every episode (sampled or greedy, both rules) stops at the fixed level, the stored log-probs are
+    reproduced, and a few PPO iterations teach the remover to keep the signal edges of the planted toy problem (noise
+    edges hurt the summing predictor) far above the random rate of 12/21 at keep 60%."""
+    subjects, data, signal = toy_problem(n=256, num_nodes=7, n_signal=5)
+    s = 8   # keep 60%: schedule level 8 = 12 of 21 edges
+    kept = removal_schedule(data.num_edges)[s]
+    torch.manual_seed(0)
+    policy = ActorCritic(POLICY_CFG, data.num_nodes, 2, data.edge_list, n_steps=20, fixed_stop_step=s)
+    env = PruningEnv(SumPredictor(), data, n_steps=20)
+    cfg = {**PPO_CFG, 'minibatch_size': 512, 'gamma': 0.8}
+    opt = torch.optim.Adam(policy.parameters(), lr=cfg['lr'])
+    g = torch.Generator().manual_seed(0)
+    for i in range(15):
+        roll = collect_rollout(policy, env, subjects, g, gamma=cfg['gamma'])
+        assert (env.stop_step == s).all() and (env.mask.sum(1) == kept).all()
+        if i == 0:
+            with torch.no_grad():
+                lp, _, _ = policy.evaluate_actions(subjects.edge_vals[roll.subj], roll.mask, roll.t,
+                                                   subjects.demo[roll.subj], roll.stop, roll.order)
+            assert torch.allclose(lp, roll.logp, atol=1e-4)
+            assert (roll.logp[roll.stop] == 0).all()
+        ppo_update(policy, opt, roll, subjects, cfg, generator=g)
+    for rule in ('threshold', 'median'):
+        res = run_greedy(policy, env, subjects, stop_rule=rule)
+        assert (res['stop_step'] == s).all() and (res['mask'].sum(1) == kept).all()
+    signal_kept = res['mask'][:, signal].float().mean().item()
+    assert signal_kept > 0.8, signal_kept
+
+
 def test_sparsity_lambda_flips_stop_at_once_to_prune_all():
     """Every edge is signal, so any removal raises the error: with λ = 0 STOP at once is optimal (the situation of the
     first GF run). With a bonus far larger than any error change, pruning to 0 edges is optimal. A few PPO iterations

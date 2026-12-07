@@ -202,3 +202,100 @@ def test_freeze_stop_is_constant_and_gets_no_gradient(fc21):
     lp, ent, v = policy.evaluate_actions(z, mask, torch.zeros(len(X), dtype=torch.long), demo, stop, order)
     lp.sum().backward()
     assert all(p.grad is not None for p in policy.stop_head.parameters())
+
+
+# ---- Greedy STOP rules (rl.greedy_stop) and fixed keep (rl.fixed_keep), 2026-12-07 ----
+def constant_stop_policy(edge_list, p, **kwargs):
+    """Policy whose STOP probability is exactly p everywhere."""
+    torch.manual_seed(0)
+    policy = ActorCritic(POLICY_CFG, 21, 3, torch.tensor(edge_list), n_steps=20, **kwargs)
+    with torch.no_grad():
+        policy.stop_head[-1].weight.zero_()
+        policy.stop_head[-1].bias.fill_(math.log(p / (1 - p)))
+    return policy
+
+
+def test_greedy_stop_rules(fc21):
+    """Constant p_stop = 0.2: threshold (p >= 0.5) never stops; median stops at the first t with
+    P(stopped by t) = 1 − 0.8^(t+1) >= 0.5, i.e. t = 3. With p = 0.7 both rules stop at step 0."""
+    edge_list, X = fc21
+    edge_vals, demo = torch.tensor(X), torch.randn(len(X), 3)
+    B, E = len(X), len(edge_list)
+    mask = torch.ones(B, E, dtype=torch.bool)
+    policy = constant_stop_policy(edge_list, 0.2)
+    for rule, expect in (('threshold', [False] * 6), ('median', [False, False, False, True, True, True])):
+        log_surv = torch.zeros(B)
+        for t, want in enumerate(expect):
+            stop, order, log_surv = policy.greedy_action(edge_vals, mask, t, demo, 10, log_surv, rule)
+            assert (stop == want).all(), (rule, t)
+            assert order.shape == (B, 10)
+    policy = constant_stop_policy(edge_list, 0.7)
+    for rule in ('threshold', 'median'):
+        assert policy.greedy_action(edge_vals, mask, 0, demo, 10, torch.zeros(B), rule)[0].all()
+    with pytest.raises(ValueError):
+        policy.greedy_action(edge_vals, mask, 0, demo, 10, torch.zeros(B), 'mode')
+
+
+def test_threshold_rule_is_the_old_greedy_act(policy_setup):
+    """greedy_action('threshold') = act(greedy=True) (the v1-v4 greedy action), so old results reproduce."""
+    policy, edge_vals, demo, E = policy_setup
+    mask = torch.ones(len(edge_vals), E, dtype=torch.bool)
+    mask[:, :30] = False
+    with torch.no_grad():   # p_stop varies across subjects, around 0.5
+        policy.stop_head[-1].weight.normal_(0, 1.0)
+        policy.stop_head[-1].bias.zero_()
+        policy.stop_head[-1].bias -= policy.policy_logits(edge_vals, mask, 3, demo)[1].median()
+    stop, order, _, _ = policy.act(edge_vals, mask, 3, demo, 10, greedy=True, with_value=False)
+    stop2, order2, _ = policy.greedy_action(edge_vals, mask, 3, demo, 10, torch.zeros(len(edge_vals)))
+    assert 0 < stop.sum() < len(stop)
+    assert torch.equal(stop, stop2) and torch.equal(order, order2)
+
+
+def test_fixed_keep_forces_stop(fc21):
+    """fixed_stop_step = 4: STOP never before step 4 and always at it (sampled and greedy, both rules), STOP log-probs
+    and H(STOP) are exactly 0, act and evaluate agree, and the STOP head gets no gradient."""
+    edge_list, X = fc21
+    edge_vals, demo = torch.tensor(X), torch.randn(len(X), 3)
+    B, E = len(X), len(edge_list)
+    policy = constant_stop_policy(edge_list, 0.9, fixed_stop_step=4)   # the STOP head would stop at once
+    mask = torch.ones(B, E, dtype=torch.bool)
+    g = torch.Generator().manual_seed(0)
+    for t, want in ((0, False), (3, False), (4, True)):
+        stop, order, logp, _ = policy.act(edge_vals, mask, t, demo, 10, generator=g)
+        assert (stop == want).all(), t
+        for rule in ('threshold', 'median'):
+            assert (policy.greedy_action(edge_vals, mask, t, demo, 10, torch.zeros(B), rule)[0] == want).all()
+        tt = torch.full((B,), t)
+        lp, ent, _ = policy.evaluate_actions(edge_vals, mask, tt, demo, stop, order)
+        assert torch.allclose(lp, logp, atol=1e-5)
+        if want:
+            assert (lp == 0).all() and (ent == 0).all()   # no choice at the forced STOP
+        else:   # log π = removal log-prob only (log(1 − p_stop) = 0), entropy = removal entropy only
+            logits, _ = policy.policy_logits(edge_vals, mask, t, demo)
+            assert torch.allclose(lp, removal_log_prob(logits, order, mask), atol=1e-5)
+            assert torch.allclose(ent, removal_entropy(logits, mask), atol=1e-5)
+    t = torch.tensor([2, 4] * (B // 2))
+    stop = t >= 4
+    order = sample_removal(policy.policy_logits(edge_vals, mask, t, demo)[0], 10)
+    lp, ent, v = policy.evaluate_actions(edge_vals, mask, t, demo, stop, order)
+    (lp.sum() + ent.sum() + v.sum()).backward()
+    assert all(p.grad is None or (p.grad == 0).all() for p in policy.stop_head.parameters())
+    assert policy.edge_head[0].weight.grad.abs().sum() > 0
+    for bad in (0, 20, 25):
+        with pytest.raises(ValueError):
+            ActorCritic(POLICY_CFG, 21, 3, torch.tensor(edge_list), n_steps=20, fixed_stop_step=bad)
+
+
+def test_fixed_keep_config():
+    from rl.setup import agent_variant, fixed_stop_step, greedy_stop_rule
+    assert fixed_stop_step({'n_steps': 20}) is None
+    assert [fixed_stop_step({'n_steps': 20, 'fixed_keep': k}) for k in (0.8, 0.6, 0.4, 0.95)] == [4, 8, 12, 1]
+    for bad in (0.0, 1.0, 0.83):
+        with pytest.raises(ValueError):
+            fixed_stop_step({'n_steps': 20, 'fixed_keep': bad})
+    assert greedy_stop_rule({}) == 'threshold' and greedy_stop_rule({'greedy_stop': 'median'}) == 'median'
+    with pytest.raises(ValueError):
+        greedy_stop_rule({'greedy_stop': 'mode'})
+    assert agent_variant({'rl': {'variant': 'median'}}) == 'median'
+    assert agent_variant({'rl': {'variant': 'median', 'agent_variant': 'main'}}) is None
+    assert agent_variant({'rl': {'variant': 'x', 'agent_variant': 's1'}}) == 's1'

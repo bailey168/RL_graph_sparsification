@@ -12,6 +12,9 @@ warmup are logged (stop_warmup column; the greedy agent then prunes to 0 edges, 
 remover's ranking) but cannot become the best checkpoint and do not count toward patience.
 PPO seed: rl.ppo.seed (default: rl.seed) seeds the policy initialisation and the rollout / minibatch generators only;
 the split, A/B halves and predictor stay on rl.seed (a second PPO seed measures run-to-run noise).
+Greedy STOP rule (rl.greedy_stop, 2026-12-07): 'threshold' (default) or 'median', used by every greedy evaluation here
+(checkpoint and final metrics). Fixed keep (rl.fixed_keep, 2026-12-07): no STOP action, every episode keeps that level;
+the STOP warmup is then off (there is no STOP to freeze).
 
 Output in {output_dir}/{FC}/{TEST}/lam{λ}[_{rl.variant}]/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
 evaluations, incl. eval seconds), best.pt (policy), last.pt (resume state), config.yaml, plots/learning_curves.png,
@@ -44,8 +47,8 @@ from rl.env import PruningEnv
 from rl.policy import ActorCritic
 from rl.ppo import collect_rollout, greedy_metrics, ppo_update, run_greedy
 from rl.predictor import clear_stage
-from rl.setup import (base_parser, get_device, load_cli_config, load_rl_data, run_tag, run_variant, sparsity_lambda,
-                      stage_dir)
+from rl.setup import (agent_variant, base_parser, fixed_stop_step, get_device, greedy_stop_rule, load_cli_config,
+                      load_rl_data, run_tag, sparsity_lambda, stage_dir)
 from rl.study import load_trained_gnn
 from rl.timing import TIMING_FILE, StageTimer
 from topk.run_sweep import append_row, free_memory, write_json
@@ -53,26 +56,32 @@ from topk.run_sweep import append_row, free_memory, write_json
 AGENT_FILES = ('metrics.json', 'best.pt', 'last.pt', 'log.csv', 'evals.csv', TIMING_FILE)
 
 
-def build_policy(cfg, data, device, policy_cfg=None):
+def build_policy(cfg, data, device, rl_cfg=None):
+    """ActorCritic for rl_cfg (default cfg['rl']): its policy block, n_steps and fixed keep."""
+    rl_cfg = rl_cfg or cfg['rl']
     edge_pre = data.preprocessors.get('edge')
     edge_scaler = (edge_pre.mean_, edge_pre.scale_) if edge_pre is not None else None
-    return ActorCritic(policy_cfg or cfg['rl']['policy'], data.num_nodes, data.demo_dim, data.edge_list,
-                       cfg['rl']['n_steps'], edge_scaler=edge_scaler).to(device)
+    return ActorCritic(rl_cfg['policy'], data.num_nodes, data.demo_dim, data.edge_list, rl_cfg['n_steps'],
+                       edge_scaler=edge_scaler, fixed_stop_step=fixed_stop_step(rl_cfg)).to(device)
 
 
-def saved_policy_cfg(cfg, agent_dir):
-    """rl.policy of the agent's own config.yaml (so v3 agents rebuild with their own edge features), else cfg's."""
+def saved_rl_cfg(cfg, agent_dir):
+    """The rl block the agent was trained with: cfg['rl'] updated with the agent's own config.yaml, so an agent rebuilds
+    with its own policy (v3 agents: z only) and fixed keep (null for agents from before 2026-12-07)."""
+    rl_cfg = dict(cfg['rl'])
     path = os.path.join(agent_dir, 'config.yaml')
     if os.path.exists(path):
         with open(path) as f:
-            saved = (yaml.safe_load(f) or {}).get('rl', {}).get('policy')
-        if saved:
-            return saved
-    return cfg['rl']['policy']
+            saved = (yaml.safe_load(f) or {}).get('rl') or {}
+        for key in ('policy', 'n_steps'):
+            if saved.get(key):
+                rl_cfg[key] = saved[key]
+        rl_cfg['fixed_keep'] = saved.get('fixed_keep')
+    return rl_cfg
 
 
 def load_agent(cfg, data, agent_dir, device):
-    policy = build_policy(cfg, data, device, saved_policy_cfg(cfg, agent_dir))
+    policy = build_policy(cfg, data, device, saved_rl_cfg(cfg, agent_dir))
     policy.load_state_dict(torch.load(os.path.join(agent_dir, 'best.pt'), map_location=device))
     return policy.eval()
 
@@ -83,6 +92,9 @@ def ppo_seed(cfg):
 
 
 def stop_warmup_iters(cfg):
+    """rl.ppo.stop_warmup_iters; 0 with rl.fixed_keep (STOP is not a choice there)."""
+    if fixed_stop_step(cfg['rl']) is not None:
+        return 0
     return int(cfg['rl']['ppo'].get('stop_warmup_iters') or 0)
 
 
@@ -153,7 +165,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     rl_cfg, ppo_cfg = cfg['rl'], cfg['rl']['ppo']
     seed, n_steps = rl_cfg['seed'], rl_cfg['n_steps']
     train_seed, warmup = ppo_seed(cfg), stop_warmup_iters(cfg)
-    lam = sparsity_lambda(cfg)
+    lam, stop_rule = sparsity_lambda(cfg), greedy_stop_rule(rl_cfg)
     os.makedirs(agent_dir, exist_ok=True)
     setup_start = time.perf_counter()
     with open(os.path.join(agent_dir, 'config.yaml'), 'w') as f:
@@ -208,10 +220,10 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                               'rollout_seconds': t1 - t0, 'update_seconds': t2 - t1})
 
         if it % ppo_cfg['eval_every'] == 0 or it == iterations:
-            val = greedy_metrics(run_greedy(policy, env, val_set, batch_size), val_set, y_pre, data.num_edges, 'val_',
-                                 lam)
-            tr = greedy_metrics(run_greedy(policy, env, train_check, batch_size), train_check, y_pre, data.num_edges,
-                                'train_', lam)
+            val = greedy_metrics(run_greedy(policy, env, val_set, batch_size, stop_rule), val_set, y_pre,
+                                 data.num_edges, 'val_', lam)
+            tr = greedy_metrics(run_greedy(policy, env, train_check, batch_size, stop_rule), train_check, y_pre,
+                                data.num_edges, 'train_', lam)
             in_warmup = policy.freeze_stop   # warmup evals: logged, never the checkpoint, no patience
             improved = not in_warmup and val['val_objective'] < state['best_val_objective']
             if improved:
@@ -249,10 +261,11 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
         policy = load_agent(cfg, data, agent_dir, device)
         metrics = {}
         for name in ('val', 'test'):
-            metrics.update(greedy_metrics(run_greedy(policy, env, data.sets[name], batch_size), data.sets[name],
-                                          y_pre, data.num_edges, f'{name}_', lam))
+            metrics.update(greedy_metrics(run_greedy(policy, env, data.sets[name], batch_size, stop_rule),
+                                          data.sets[name], y_pre, data.num_edges, f'{name}_', lam))
     timer.finish()
-    row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam, 'variant': run_variant(cfg),
+    row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam, 'variant': agent_variant(cfg),
+           'greedy_stop': stop_rule, 'fixed_keep': rl_cfg.get('fixed_keep'),
            'best_iteration': state['best_iteration'], 'iterations_run': state['iteration'],
            'ppo_batch': ppo_cfg['subjects_per_iter'], 'ppo_patience': ppo_cfg['patience'], 'ppo_seed': train_seed,
            'stop_warmup_iters': warmup, 'edge_features': '+'.join(policy.edge_features),
@@ -281,10 +294,13 @@ def main():
             if os.path.exists(os.path.join(agent_dir, 'metrics.json')):
                 print(f"[{fc_type}|{test}] Agent complete, skipping")
                 continue
-            print(f"\n=== {fc_type} | {test} | PPO agent | {run_tag(sparsity_lambda(cfg), run_variant(cfg))} | "
+            fixed = cfg['rl'].get('fixed_keep')
+            print(f"\n=== {fc_type} | {test} | PPO agent | {run_tag(sparsity_lambda(cfg), agent_variant(cfg))} | "
                   f"{cfg['rl']['ppo']['subjects_per_iter']} subjects/iteration, patience "
                   f"{cfg['rl']['ppo']['patience']}, PPO seed {ppo_seed(cfg)}, STOP warmup "
-                  f"{stop_warmup_iters(cfg)} iterations ===")
+                  f"{stop_warmup_iters(cfg)} iterations, "
+                  f"{f'fixed keep {fixed:g} (no STOP)' if fixed is not None else 'greedy STOP ' + greedy_stop_rule(cfg['rl'])}"
+                  f" ===")
             try:
                 timer = StageTimer(agent_dir, device)
                 with timer.section('load_data'):
