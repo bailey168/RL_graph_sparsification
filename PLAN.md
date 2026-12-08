@@ -343,7 +343,8 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] RL v4 code (2026-12-07): policy edge features z + sign + |FC| (no prior), STOP warmup, `rl.ppo.seed`, `final_gnn.py --skip-if-keep-all`, feature-permutation check in the diagnostic, output_dir `rl_ppo_v4`. 163 fast tests pass
 - [x] RL v4 on the cluster: λ 0 / 0.01 / 0.02 / 0.04 (+ PPO seed 1) / 0.06 / 0.08 agents, final GNNs for λ 0.02–0.08, diagnostic + summary (2026-12-07). See "Results (2026-12-07): RL v4"
 - [x] Greedy STOP rule `rl.greedy_stop: median`, `rl.fixed_keep`, `rl.agent_variant`, per-rule and fixed-keep diagnostic tables (2026-12-07; the two switches ported by hand from the `rl-variant-sweep` branch). See "Change (2026-12-07)"
-- [ ] On the cluster (commands in "Change (2026-12-07)"): (A) diagnostic re-scores the v4 agents under both rules; (B) z-only + warmup ablation at λ 0.04, PPO seeds 0 / 1; (C) fixed-keep agents at 80 / 60 / 40% (λ 0) with final GNNs; then median-rule final GNNs where the median rule helps
+- [x] On the cluster (2026-12-07): (A) diagnostic under both greedy rules; (B) z-only + warmup at λ 0.04, PPO seeds 0 / 1; (C) fixed-keep agents at 80 / 60 / 40% (λ 0) with final GNNs. See "Results (2026-12-07, round 2)"
+- [ ] Next runs not decided yet (proposals in "Results (2026-12-07, round 2)"): keep60 rerun with patience 30, λ 0.06 median-rule final GNN, final-GNN seed repeats
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -724,3 +725,110 @@ Read-outs: (A) `greedy_rules` median vs threshold gain per λ; (B) `feature_impo
 `lam0.04_zonly*` vs v4 λ 0.04 (0.0706 / 0.0669) and v3 (0.0591); (C) `fixed_keep` R² minus weakest-|FC|-first at each
 level (frozen predictor) and the final GNNs vs top-K v2 at 0.8 / 0.6 / 0.4 (0.093 / 0.087 / 0.085) on `rl_vs_topk`.
 
+## Results (2026-12-07, round 2): median STOP, z-only, fixed keep (`code_outputs/rl_ppo_v4/`)
+FC55 × GF. Reference = top-K v2 personal masks, test R² on split seed 0 (the RL split) and the 5-split mean ± SD:
+full 0.0968 (0.0982 ± 0.0026), 0.8 0.0889 (0.0935 ± 0.0069), 0.6 0.0767 (0.0872 ± 0.0075), 0.4 0.0905 (0.0846 ± 0.0052).
+Each RL final GNN is one training seed, so test-R² differences below ~0.01 are within seed noise.
+
+**A. Median greedy STOP rule** (`greedy_rules_FC55_GF.csv`, no retraining)
+- λ 0.06: fixes the all-or-nothing behaviour. Threshold: 4% keep, 89% of subjects at 0 edges, frozen-predictor val R²
+  0.032. Median: 84 ± 10% keep, no subject at 0% or 100%, val R² 0.087, objective gain vs keep-all −0.0056 val /
+  −0.0075 test (threshold +0.0009 / −0.0006). Best learned-STOP result so far.
+- STOP still adds nothing over a fixed level: weakest-|FC|-first at a fixed 85% gives val R² 0.089; at 55% its λ 0.06
+  gain is −0.0178; random order at 60% gives −0.0050 (≈ the agent's −0.0056).
+- λ 0.08: median keeps 48%, val R² 0.034, gain +0.015 (worse than keep-all): its remover is the worst (AUC 0.037).
+  λ 0.04 / s1 / zonly*: median keeps ~99% (the subjects with p_stop ≥ 0.5 at step 0 keep all under both rules), gain ≈ 0.
+  λ ≤ 0.02: keep all under both rules.
+- Meaning: median matches the policy PPO trained, and under it a learned STOP acts like a fixed level set by λ, not a
+  per-subject choice (consistent with the flat P(STOP) along the path).
+
+**B. FC features** (forced-path AUC at λ 0.04; random 0.0626, weakest-|FC|-first 0.0706)
+
+| policy | PPO seed 0 | PPO seed 1 |
+|---|---|---|
+| z only + warmup | 0.0647 | 0.0618 |
+| z + sign + abs + warmup (v4) | 0.0706 | 0.0669 |
+| v3: z only, no warmup | 0.0591 | – |
+
+- The features add ~0.005–0.006 in both seeds and the warmup about as much; only the feature runs reach top-K level.
+  Supports keeping `[z, sign, abs]`. Caveats: 2 seeds; the s1 feature agent shows ~0 permutation importance for abs.
+- Greedy behaviour is unchanged (λ 0.04 zonly keeps all or prunes to 0; zonly-s1 has 20% of subjects at 0 edges).
+
+**C. Fixed-keep removers** (λ 0; `fixed_keep_FC55_GF.csv`, `rl_results.csv`)
+
+| keep | frozen-predictor val R²: agent / weakest-\|FC\| / random | final GNN test R² (val) | top-K test, split 0 (5-split mean) |
+|---|---|---|---|
+| 0.8 | 0.0874 / 0.0889 / 0.0805 (test 0.0857 / 0.0829) | **0.0966** (0.0995) | 0.0889 (0.0935) |
+| 0.6 | 0.0674 / 0.0838 / 0.0721 (failed run) | 0.0762 (0.0802) | 0.0767 (0.0872) |
+| 0.4 | **0.0758** / 0.0724 / 0.0589 (test 0.0699 / 0.0684) | 0.0785 (0.0807) | 0.0905 (0.0846) |
+
+- keep40 is the first RL remover that beats top-K on the RL objective (val and test; on val at every level 0.35–0.6).
+  It needed 250 iterations (184 min) to peak.
+- keep80's final GNN (0.0966) equals the full graph (0.0959–0.0968) with 20% fewer edges, +0.008 over top-K at 0.8 on
+  the same split, but within one top-K seed SD of the 5-split mean.
+- keep40's frozen-predictor advantage does not carry over to a retrained GNN (0.0785 vs top-K 0.0905, same split): the
+  agent learns which edges this predictor (trained with random masks) can lose, which a retrained GNN does not reward.
+- keep60 is an early-stopping artifact: best eval at iteration 10 (R² 0.067, below random), then 10 evals without
+  beating it, so patience ended the run at iteration 110. keep40 did not pass its iteration-20 value until iteration 60.
+- Sampling stays near random: removal entropy stays at ~99% of its maximum for the whole run (keep40 0.923 → 0.917, max
+  12/13 ≈ 0.923). The greedy order improves while rollouts stay almost uniform, so val evals are noisy and patience
+  trips easily.
+
+**Overall.** Removal order is at top-K level (features + warmup; fixed keep beats top-K on the predictor at 40%). STOP,
+under the right rule, gives sensible keep levels but no per-subject benefit over a fixed level. Final GNNs: RL ≈ top-K;
+keep80 is the best RL number (full-graph R² at 80% keep) but rests on one seed. Write-up claim so far: "RL matches top-K
+/ full-graph R² with 20% fewer edges", not "RL beats top-K".
+
+**Proposed next steps (not decided; user chose to record only, 2026-12-07)**
+1. Rerun keep60 with longer patience (config only), and use patience 30 for later fixed-keep runs:
+   `python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0 rl.fixed_keep=0.6 rl.ppo.patience=30 rl.variant=keep60-p30`, then its final GNN.
+2. Median-rule final GNN at λ 0.06 (agent exists):
+   `python rl/final_gnn.py --tests GF --set rl.sparsity_lambda=0.06 rl.variant=median rl.agent_variant=main rl.greedy_stop=median`
+3. Final-GNN seed repeats (small code change): `rl.final_seed` (default null = `rl.seed`) for stage-3 training only, so
+   keep80, keep40 and the full graph can be retrained with seeds 1 and 2 on the same split. Needed before claiming
+   keep80 ≥ top-K.
+4. To discuss (design change): close the frozen-predictor → retrained-GNN gap, e.g. train the reward predictor on
+   weakest-|FC|-first masks as well as random ones.
+- Not proposed now: median as the default rule (would change v1–v4 reproduction).
+
+## Change (2026-12-07): FC180 data (seed-based, Glasser 180), GF CSV (user request)
+New cluster. FC21/FC55 data now under `/external/rprshnas01/tigrlab/scratch/bng/cartbind/data/UKB_new_data/combined_data_no_outliers/`
+(configs still point at the old `/scratch/bng/...` paths, to update when FC180 goes into top-K/RL).
+
+**Source.** `/external/rprshnas01/netdata_kcni/dflab/team/ma/ukb/imaging/seed_based_correlation/{eid}.txt`, 30,949 files.
+From "Opposing brain signatures of sleep in task-based and resting-state conditions" (Nat Commun 2023,
+doi 10.1038/s41467-023-43737-7): resting-state, HCP-MMP1.0 with left and right regions merged (180), FSL dual regression
+with each region as a seed, mean over each target region. The paper then divided rows by the diagonal; the files are
+before that step. (`rdsa_connectivity_*.npy` in the parent folder is the task representational connectivity, not used.)
+
+**File format** (checked on 1,000–2,000-file samples, no EIDs printed):
+- 180 rows × (label + 180 values). Row labels `V1_ROI`, … in a varying order (78 orders in 200 files): match rows by label.
+- Columns are in Glasser index order in every file (recovered from the data: own region = row max in 99% of group-mean
+  rows; fixed order wins in 1,842/1,842 testable files).
+- ~1.7% of files repeat rows (identical copies; keep the first); ~1.2% have an empty or NaN seed row (dropped).
+- Values are dual-regression betas: diagonal median 0.92, off-diagonal mean −0.05, tails to about −4 / +2.7, asymmetric
+  (corr(M, Mᵀ) median 0.35). Dividing by the diagonal makes it worse (16% of subjects have a diagonal < 0.1).
+- After z-scoring each row over its off-diagonal: i→j vs j→i r = 0.75 within subject and 0.78 across subjects per pair
+  (99.3% of pairs > 0.5; raw: 0.34). So the asymmetry is mostly per-seed offset and scale.
+- GF overlap: 28,536 of 65,293 GF subjects have a file (the paper processed an older UKB release, ~31k subjects).
+
+**Preprocessing (proposed, default of the script):** row z-score (off-diagonal) → (Z + Zᵀ)/2 → 16,110 undirected edges;
+the pipeline's per-edge z-score is applied later as usual. `--edge-value raw` gives (M + Mᵀ)/2 instead. The raw seed
+means, seed SDs and brain-wide mean are kept as extra columns, so the brain-wide-mean decision can wait.
+
+**Script:** `data_prep/make_fc180_csv.py` (tests: `tests/test_make_fc180_csv.py`, synthetic files only). It keeps every
+column of the old GF CSV for subjects with a valid file, in the old row order, and appends `FC180 (A-B)` (16,110; the
+`parse_region_map` format), `FC180_seed_mean (A)`, `FC180_seed_sd (A)`, `FC180_global_mean`. Output (never the FC21/FC55
+file): `.../UKB_new_data/combined_data_FC180_{rowz|raw}_no_outliers/combined_data_GF_no_outliers.csv`, so configs only
+need another `paths.data_dir`. Prints aggregate counts and a QC line (fraction of seeds whose max is their own region).
+```bash
+python -u data_prep/make_fc180_csv.py --test GF --limit 200 --workers 4   # smoke (writes *_limit200.csv; delete after)
+python -u data_prep/make_fc180_csv.py --test GF --workers 8               # full: ~28.2k rows, ~5 GB; job with 32 GB RAM
+```
+
+**Open (to discuss next):**
+1. Brain-wide mean / seed stats: drop, add seed means and SDs as node features, or add the global mean next to the demographics.
+2. FC180 in top-K/RL: `region_names/FC180_regions.txt` (+ network groupings), `fc_types` entry, `data_dir`; a faster
+   format than an ~18k-column CSV; 16,110 edges vs 1,485 needs an RL design round (episode length / action space).
+3. Not comparable 1:1 with FC21/FC55 (regression betas between cortical regions vs ICA full correlation), and n ≈ 28.5k
+   vs 65k; FC21/FC55 can be rerun on the same subjects (their columns are kept in the FC180 CSV).
