@@ -879,7 +879,7 @@ python -u data_prep/make_fc180_csv.py --test GF --workers 8 --overwrite 2>&1 | t
 python tests/bench_training.py --device cuda --fc FC180 --models gatv2 --loaders tensor --keep 1.0 --subjects 28000 \
     --batch-size 16 32 64 --epochs 1 --config configs/topk_gat_fc180.yaml        # → training.batch_size
 python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml --keep 1.0 0.2 --seeds 0 --max-subjects 2000 --max-epochs 3   # smoke
-python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml              # full: 18 runs
+python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml              # full (see the 1-seed update below)
 ```
 
 **Update (2026-12-08, later, user decision): the run uses the summaries removed by row z-scoring.**
@@ -890,5 +890,22 @@ python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml             
 add). Reading the results: keep 0.0 is no longer demographics-only but demographics + global mean + seed stats (node
 features reach the readout without edges); keep > 0 shows what the edges add on top.
 
-Open: the FC180 batch size (and whether lr needs to change with it); per-epoch time decides whether the 18-run sweep is
-affordable; FC180 network groupings; the plain-config comparison run; the RL round.
+**Update (2026-12-08, later): batch 128, 1 seed.** GPU benchmark on the old cluster (FC180, GATv2, keep 1.0, 28k
+subjects, `tests/bench_training.py`):
+
+| batch | s/epoch | peak GPU |
+|---|---|---|
+| 16 | 56.0 | 12.6 GB |
+| 32 | 54.2 | 19.2 GB |
+| 64 | 53.5 | 32.2 GB |
+| 128 | 53.3 | 58.2 GB |
+
+Compute-bound (each epoch is the same ~630M edge evaluations), so batch size does not change speed. Chosen: batch 128,
+the largest that fits comfortably in 96 GB and the closest to the FC55 baseline's 512, with lr 0.005 unchanged (revisit
+if the smoke run is unstable). Seeds: **1 seed (seed 0, also the RL split) for now** (user decision), so 6 runs, about
+5–9 h (min 80 epochs × ~54 s at keep 1.0; lower keep levels are cheaper). More seeds later with `--seeds 1 2`.
+```bash
+python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml --keep 1.0 0.2 --max-subjects 2000 --max-epochs 3   # smoke
+python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml              # full: 6 runs
+```
+Open: more seeds; FC180 network groupings; the plain-config comparison run; the RL round.

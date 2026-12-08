@@ -4,7 +4,7 @@
 # tensors per layer, so batch 512 does not fit on a GPU. Pick the batch size with
 #   python tests/bench_training.py --device cuda --fc FC180 --models gatv2 --loaders tensor --keep 1.0 --subjects 28000 \
 #       --batch-size 16 32 64 --epochs 1 --config configs/topk_gat_fc180.yaml
-# FC180 only and 3 seeds (user decision 2026-12-08). The FC180 data file also has the FC25 / FC100 columns, so FC55 can
+# FC180 only (user decision 2026-12-08). The FC180 data file also has the FC25 / FC100 columns, so FC55 can
 # run on the same subjects later with --fc FC55 FC180. eid_dir / region_dir come from topk.yaml.
 # Run now: configs/topk_gat_fc180_stats.yaml (+ seed means / SDs as node features, + global mean as a covariate);
 # this plain config is the later comparison.
@@ -16,7 +16,9 @@ paths:
 
 sweep:
   fc: [FC180]
-  seeds: [0, 1, 2]
+  seeds: [0]              # 1 seed for now (user decision 2026-12-08); more later with --seeds 1 2 (finished runs skip)
 
 training:
-  batch_size: 32          # placeholder: set from the GPU benchmark above
+  batch_size: 128         # benchmark (keep 1.0, 28k subjects): batch 16 / 32 / 64 / 128 -> 56 / 54 / 54 / 53 s/epoch,
+                          # peak GPU 12.6 / 19.2 / 32.2 / 58.2 GB. Compute-bound, so the largest that fits (closest to
+                          # the FC55 baseline's 512); lr 0.005 unchanged
