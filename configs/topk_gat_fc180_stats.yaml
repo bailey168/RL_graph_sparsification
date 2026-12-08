@@ -1,0 +1,18 @@
+# FC180 top-K with the summaries that the row z-scoring of the edges removes (user decision 2026-12-08):
+#   - node features: each region's raw seed mean and SD (model.node_stats; z-scored per node and stat on train, then
+#     projected and added to the node-ID embedding)
+#   - FC180_global_mean (brain-wide mean connectivity) as one more numeric covariate next to age and head motion
+# Everything else as configs/topk_gat_fc180.yaml (same subjects, splits, seeds, masks and training), so a later run of
+# that plain config shows what these summaries add.
+# Note: keep 0.0 is then no longer demographics-only: no edges, but demographics + global mean + seed stats (the node
+# features reach the readout without edges). Keep levels > 0 show what the edges add on top of these summaries.
+base: topk_gat_fc180.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gat_fc180_stats
+
+model:
+  node_stats: true
+
+demographics:
+  numeric: [p21003_i2, p25741_i2, FC180_global_mean]   # age, head motion, brain-wide mean (full list: lists replace)

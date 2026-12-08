@@ -36,14 +36,64 @@ def parse_region_map(region_file_path):
     return node_names, edge_list, lines
 
 
-def load_subject_table(test, cfg, max_subjects=None):
-    """Load the combined CSV for a cognitive test, indexed by eid, optionally filtered to the EID list."""
+def subject_table_path(test, cfg):
+    """combined_data_{TEST}_no_outliers.parquet if it exists in paths.data_dir (fast, column subsets), else the .csv."""
+    stem = os.path.join(cfg['paths']['data_dir'], f'combined_data_{test}_no_outliers')
+    return stem + '.parquet' if os.path.exists(stem + '.parquet') else stem + '.csv'
+
+
+def node_stats_enabled(cfg):
+    return bool(cfg.get('model', {}).get('node_stats', False))
+
+
+def node_stat_columns(fc_type, node_names, cfg):
+    """One list of per-node columns per stat, e.g. [['FC180_seed_mean (V1)', ...], ['FC180_seed_sd (V1)', ...]]."""
+    prefixes = cfg['fc_types'][fc_type].get('node_stat_prefixes')
+    if not prefixes:
+        raise ValueError(f"model.node_stats needs fc_types.{fc_type}.node_stat_prefixes (no node stats for {fc_type})")
+    return [[f'{prefix} ({node})' for node in node_names] for prefix in prefixes]
+
+
+def needed_columns(test, fc_types, cfg):
+    """Columns extract_arrays needs for these FC types (target, demographics, edges, node stats if enabled)."""
+    demo_cfg = cfg['demographics']
+    cols = demo_cfg['numeric'] + demo_cfg['categorical'] + [cfg['tests'][test]]
+    for fc_type in fc_types:
+        region_file = os.path.join(cfg['paths']['region_dir'], cfg['fc_types'][fc_type]['regions_file'])
+        node_names, _, brain_cols = parse_region_map(region_file)
+        cols += brain_cols
+        if node_stats_enabled(cfg):
+            cols += [c for stat in node_stat_columns(fc_type, node_names, cfg) for c in stat]
+    return list(dict.fromkeys(cols))
+
+
+def load_subject_table(test, cfg, max_subjects=None, fc_types=None):
+    """Load the combined table for a cognitive test, indexed by eid, optionally filtered to the EID list.
+
+    Reads the .parquet copy when there is one (see subject_table_path). With fc_types, only the columns those FC
+    types need are read (plus eid); fc_types=None reads every column. Rows are the same either way.
+    """
     paths = cfg['paths']
-    csv_path = os.path.join(paths['data_dir'], f'combined_data_{test}_no_outliers.csv')
-    df = pd.read_csv(csv_path)
+    path = subject_table_path(test, cfg)
+    is_parquet = path.endswith('.parquet')
+    columns = None
+    if fc_types is not None:
+        if is_parquet:
+            import pyarrow.parquet as pq
+            header = pq.read_schema(path).names
+        else:
+            header = pd.read_csv(path, nrows=0).columns.tolist()
+        wanted = needed_columns(test, fc_types, cfg)
+        missing = [c for c in wanted if c not in header]
+        if missing:
+            raise ValueError(f"Missing {len(missing)} expected columns in {path} (e.g., {missing[:3]})")
+        columns = (['eid'] if 'eid' in header else []) + wanted
+    df = pd.read_parquet(path, columns=columns) if is_parquet else pd.read_csv(path, usecols=columns)
+    if columns is not None:
+        df = df[columns]   # usecols keeps the file's order; same column order for CSV and Parquet
     if 'eid' in df.columns:
         df = df.set_index('eid')
-    print(f"[{test}] Loaded {len(df)} rows from {csv_path}")
+    print(f"[{test}] Loaded {len(df)} rows x {df.shape[1]} columns from {path}")
 
     if cfg['split']['use_eid_file']:
         eid_file = os.path.join(paths['eid_dir'], test, f'{test}_all_eids.txt')
@@ -73,17 +123,21 @@ def extract_arrays(df, test, fc_type, cfg):
     demo_cols = demo_cfg['numeric'] + demo_cfg['categorical']
     target_col = cfg['tests'][test]
 
-    missing = [c for c in brain_cols + demo_cols + [target_col] if c not in df.columns]
+    stat_cols = node_stat_columns(fc_type, node_names, cfg) if node_stats_enabled(cfg) else []
+    missing = [c for c in brain_cols + demo_cols + [target_col] + [c for st in stat_cols for c in st]
+               if c not in df.columns]
     if missing:
         raise ValueError(f"Missing {len(missing)} expected columns in CSV (e.g., {missing[:3]})")
 
     X_raw, X_demo, y = df[brain_cols], df[demo_cols], df[target_col]
-    for values, what in [(X_raw, "the brain edge features"), (X_demo, "the demographic features"),
-                         (y, f"the target variable '{target_col}'")]:
+    checks = [(X_raw, "the brain edge features"), (X_demo, "the demographic features"),
+              (y, f"the target variable '{target_col}'")]
+    checks += [(df[cols], "the node stats") for cols in stat_cols]
+    for values, what in checks:
         if values.isna().to_numpy().any():
             raise ValueError(f"Missing data (NaNs) detected in {what}.")
 
-    return {
+    out = {
         'X_raw': X_raw.to_numpy(dtype=np.float32),
         'X_demo': X_demo,
         'y': y.to_numpy(dtype=np.float64),
@@ -91,6 +145,9 @@ def extract_arrays(df, test, fc_type, cfg):
         'node_names': node_names,
         'edge_list': edge_list,
     }
+    if stat_cols:   # (N, nodes, stats), e.g. FC180 seed means and SDs (model.node_stats)
+        out['X_node'] = np.stack([df[cols].to_numpy(dtype=np.float32) for cols in stat_cols], axis=-1)
+    return out
 
 
 def make_split(eids, cfg, seed=None):
@@ -120,7 +177,8 @@ def prepare_splits(arrays, split_idx, cfg):
     """Fit preprocessors on train only, and return per-split arrays ready for graph building.
 
     Per split: 'rank_scores' (N, E) = |raw FC| used for top-K, 'edge_vals' (N, E) signed values put on edges,
-    'demo' (N, D), 'y' (N,) scaled target, 'eids' (N,).
+    'demo' (N, D), 'y' (N,) scaled target, 'eids' (N,); with node stats (arrays['X_node']) also 'node_feats'
+    (N, nodes, S), z-scored per node and stat on train.
     """
     demo_cfg = cfg['demographics']
     graph_cfg = cfg['graph']
@@ -141,6 +199,11 @@ def prepare_splits(arrays, split_idx, cfg):
     if graph_cfg['edge_value'] == 'standardized':
         edge_pre = preprocessors['edge'] = StandardScaler().fit(arrays['X_raw'][tr])
 
+    node_pre = None
+    if 'X_node' in arrays:
+        node_shape = arrays['X_node'].shape[1:]
+        node_pre = preprocessors['node'] = StandardScaler().fit(arrays['X_node'][tr].reshape(len(tr), -1))
+
     out = {}
     for name in SPLITS:
         idx = split_idx[name]
@@ -152,4 +215,7 @@ def prepare_splits(arrays, split_idx, cfg):
             'y': y_pre.transform(arrays['y'][idx].reshape(-1, 1)).flatten().astype(np.float32),
             'eids': arrays['eids'][idx],
         }
+        if node_pre is not None:
+            flat = arrays['X_node'][idx].reshape(len(idx), -1)
+            out[name]['node_feats'] = node_pre.transform(flat).astype(np.float32).reshape(len(idx), *node_shape)
     return out, preprocessors

@@ -1,0 +1,22 @@
+# FC180 top-K sweep with the fixed GATv2 (topk/run_sweep.py --config configs/topk_gat_fc180.yaml).
+# Same model and training as configs/topk_gat.yaml (the FC55 v2 baseline) except the batch size: FC180 graphs are
+# almost complete (16,110 edges, ~32k directed edges per subject at keep 1.0), and GATv2 keeps edges × heads × hidden
+# tensors per layer, so batch 512 does not fit on a GPU. Pick the batch size with
+#   python tests/bench_training.py --device cuda --fc FC180 --models gatv2 --loaders tensor --keep 1.0 --subjects 28000 \
+#       --batch-size 16 32 64 --epochs 1 --config configs/topk_gat_fc180.yaml
+# FC180 only and 3 seeds (user decision 2026-12-08). The FC180 data file also has the FC25 / FC100 columns, so FC55 can
+# run on the same subjects later with --fc FC55 FC180. eid_dir / region_dir come from topk.yaml.
+# Run now: configs/topk_gat_fc180_stats.yaml (+ seed means / SDs as node features, + global mean as a covariate);
+# this plain config is the later comparison.
+base: topk_gat.yaml
+
+paths:
+  data_dir: /scratch/bng/cartbind/data/UKB_new_data/combined_data_FC180_rowz_no_outliers   # .parquet read if present
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gat_fc180
+
+sweep:
+  fc: [FC180]
+  seeds: [0, 1, 2]
+
+training:
+  batch_size: 32          # placeholder: set from the GPU benchmark above

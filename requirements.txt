@@ -2,6 +2,7 @@ torch
 torch_geometric
 numpy
 pandas
+pyarrow          # Parquet copy of the FC180 data (data_prep/make_fc180_csv.py, common/data.py)
 scikit-learn>=1.2
 pyyaml
 joblib

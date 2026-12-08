@@ -13,6 +13,9 @@ paths:
 
 # FC21 = UKB FC25 (21 nodes), FC55 = UKB FC100 (55 nodes).
 # Region files keep the original CSV column names, e.g. "FC25 (IC1-IC2)".
+# FC180 = seed-based connectivity, Glasser HCP-MMP1.0 with left + right merged (180 nodes, 16,110 edges), built by
+# data_prep/make_fc180_csv.py into its own data folder (see configs/topk_gat_fc180.yaml). node_stat_prefixes: the
+# per-node columns used as node features when model.node_stats is true (raw seed mean / SD of each region's row).
 fc_types:
   FC21:
     regions_file: FC21_regions.txt
@@ -20,6 +23,10 @@ fc_types:
   FC55:
     regions_file: FC55_regions.txt
     num_nodes: 55
+  FC180:
+    regions_file: FC180_regions.txt
+    num_nodes: 180
+    node_stat_prefixes: [FC180_seed_mean, FC180_seed_sd]
 
 tests:
   GF: p20016_i2
@@ -65,6 +72,8 @@ model:
   pooling: attention      # attention | mean
   include_demo: true
   demo_embed_dim: 8
+  node_stats: false       # true: add each node's stats (fc_types.<FC>.node_stat_prefixes, z-scored on train) to its
+                          # node-ID embedding through a linear projection. FC180 only; top-K only (not RL yet)
 
 training:
   batch_size: 512

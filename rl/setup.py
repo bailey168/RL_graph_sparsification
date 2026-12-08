@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from common.config import load_config
-from common.data import SPLITS, extract_arrays, load_subject_table, make_split, prepare_splits
+from common.data import SPLITS, extract_arrays, load_subject_table, make_split, node_stats_enabled, prepare_splits
 from rl.masking import SubjectTensors
 from rl.policy import GREEDY_STOP_RULES
 
@@ -182,6 +182,8 @@ def split_halves(n_train, agent_frac, seed):
 
 
 def load_rl_data(cfg, test, fc_type, device, max_subjects=None, save=True):
+    if node_stats_enabled(cfg):
+        raise NotImplementedError("model.node_stats is top-K only for now (RL support is a later design round)")
     rl_cfg = cfg['rl']
     df = load_subject_table(test, cfg, max_subjects)
     eids = df.index.to_numpy()

@@ -38,7 +38,7 @@ GRAPH_FORMATS = ('gcn_norm', 'edge_attr')
 
 
 def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_loop_weight=1.0,
-                 graph_format='gcn_norm'):
+                 graph_format='gcn_norm', node_feats=None):
     """Build one PyG Data object per subject from its kept edges.
 
     edge_vals: (N, E) signed values carried by edges; top_idx: (N, k) kept edge indices;
@@ -47,6 +47,7 @@ def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_l
     graph_format 'gcn_norm' (GCNNet): `edge_weight` from signed_gcn_norm, both directions plus self-loops.
     graph_format 'edge_attr' (GATv2Net): `edge_attr` (2k, 1) holding the raw edge values, both directions,
     no self-loops (GATv2Conv adds its own); self_loop_weight is ignored.
+    node_feats: optional (N, num_nodes, S) per-node inputs (e.g. FC180 seed means / SDs), stored as `node_feats`.
     """
     if graph_format not in GRAPH_FORMATS:
         raise ValueError(f"Unknown graph_format '{graph_format}' (expected one of {GRAPH_FORMATS})")
@@ -54,6 +55,7 @@ def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_l
     demo_t = torch.from_numpy(demo).float().unsqueeze(1)   # (N, 1, D)
     y_t = torch.from_numpy(y).float().unsqueeze(1)          # (N, 1)
     src_global, dst_global = edge_list[:, 0], edge_list[:, 1]
+    node_t = None if node_feats is None else torch.from_numpy(np.ascontiguousarray(node_feats)).float()
 
     data_list = []
     for i in range(len(eids)):
@@ -61,14 +63,16 @@ def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_l
         src, dst, w = src_global[idx], dst_global[idx], edge_vals[i, idx].astype(np.float64)
         if graph_format == 'gcn_norm':
             edge_index, edge_weight = signed_gcn_norm(src, dst, w, num_nodes, self_loop_weight)
-            edge_feats = {'edge_weight': torch.from_numpy(edge_weight).float()}
+            fields = {'edge_weight': torch.from_numpy(edge_weight).float()}
         else:
             edge_index = np.stack([np.concatenate([src, dst]), np.concatenate([dst, src])])
-            edge_feats = {'edge_attr': torch.from_numpy(np.concatenate([w, w])).float().view(-1, 1)}
+            fields = {'edge_attr': torch.from_numpy(np.concatenate([w, w])).float().view(-1, 1)}
+        if node_t is not None:
+            fields['node_feats'] = node_t[i]
         data_list.append(Data(
             x=x_node,
             edge_index=torch.from_numpy(edge_index).long().view(2, -1),
-            **edge_feats,
+            **fields,
             demographics=demo_t[i],
             y=y_t[i],
             eid=torch.tensor([int(eids[i])], dtype=torch.long),

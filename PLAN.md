@@ -826,9 +826,69 @@ python -u data_prep/make_fc180_csv.py --test GF --limit 200 --workers 4   # smok
 python -u data_prep/make_fc180_csv.py --test GF --workers 8               # full: ~28.2k rows, ~5 GB; job with 32 GB RAM
 ```
 
-**Open (to discuss next):**
-1. Brain-wide mean / seed stats: drop, add seed means and SDs as node features, or add the global mean next to the demographics.
-2. FC180 in top-K/RL: `region_names/FC180_regions.txt` (+ network groupings), `fc_types` entry, `data_dir`; a faster
-   format than an ~18k-column CSV; 16,110 edges vs 1,485 needs an RL design round (episode length / action space).
-3. Not comparable 1:1 with FC21/FC55 (regression betas between cortical regions vs ICA full correlation), and n ≈ 28.5k
-   vs 65k; FC21/FC55 can be rerun on the same subjects (their columns are kept in the FC180 CSV).
+**First full run (2026-12-07, cluster):** 28,536 GF subjects with a file → `ok` 27,815 + `ok_deduplicated` 447 =
+**28,262 rows** × 20,585 columns (old 4,114 + 16,110 edges + 360 seed stats + global mean), 6.14 GB CSV, 27 min (files
+read in ~2 min, the rest is CSV writing). Dropped: empty seed row 197, NaN seed row 77. QC (fraction of seeds whose
+strongest column is their own region): p1 0.556, p5 0.672, median 0.878; 7 subjects < 0.3 (kept in this first file).
+Not comparable 1:1 with FC21/FC55 (regression betas between cortical regions vs ICA full correlation); FC55 can run on
+the same subjects (its columns are in the FC180 file).
+
+## Change (2026-12-08): FC180 round 2, data rebuild + top-K support (user decisions)
+Decisions: (1) drop the 7 QC failures; (2) Parquet copy next to the CSV; (3) seed means / SDs as an optional node
+feature; (4) data + top-K now, **RL with FC180 is a separate design round** (16,110 edges: episode length / action
+space); (5) FC180 top-K baseline = the same fixed GATv2 as the FC55 v2 baseline, with a smaller batch chosen by a GPU
+memory benchmark (FC180 graphs are near-complete: ~32k directed edges per subject at keep 1.0, so batch 512 needs tens
+of GB per GATv2 layer); (6) no FC180 network groupings yet (all regions "Other" in the summaries).
+
+- `data_prep/make_fc180_csv.py`: `--min-diag-frac 0.3` (default; status `low_qc`), writes a `.parquet` copy next to the
+  CSV (`--formats csv parquet`; FC180 columns float32 = what the loader makes of the CSV values),
+  `--write-region-file` → `region_names/FC180_regions.txt` (16,110 edges, Glasser order; a test checks it).
+- `common/data.py`: `load_subject_table(..., fc_types=None)` reads the Parquet copy when it exists, and with `fc_types`
+  only `eid` + demographics + target + those FCs' edges (+ node stats); same rows and the same column order for CSV
+  and Parquet. `model.node_stats: true` → `extract_arrays` gives `X_node` (N, nodes, S) from
+  `fc_types.<FC>.node_stat_prefixes`, and `prepare_splits` z-scores each (node, stat) on train (`preprocessors['node']`)
+  → `node_feats`.
+- `common/models.py`: `node_stat_dim > 0` adds `node_stat_proj = Linear(S, embedding_dim)` to the node-ID embedding.
+  Initialised like the embedding (weights N(0, 0.02), bias 0) rather than Kaiming as first planned: with S = 2 Kaiming
+  would start ~70× larger than the embedding. Created after all other modules, so with node stats off the parameters,
+  init and checkpoints are unchanged (tested). `forward_dense` (RL) raises with node stats; `rl/setup.py` refuses
+  `model.node_stats`.
+- `common/loader.py`: `GraphTensors.from_arrays` builds the stacked tensors in chunks without per-subject `Data` objects
+  (FC180 at keep 1.0 would need ~20 GB RAM for them); bit-identical to `GraphTensors(build_graphs(...))` for both
+  formats, any keep / mask / self-loop weight (tested). `topk/run_sweep.py` and `run_optuna.py` use it through
+  `stage_split` (PyG lists only for `training.loader: pyg`), so existing results are unchanged. `node_feats` are carried
+  by `build_graphs`, `GraphTensors` and the batches.
+- Configs: `fc_types.FC180` and `model.node_stats: false` in `topk.yaml`; `configs/topk_gat_fc180.yaml` and
+  `configs/topk_gat_fc180_stats.yaml` (node stats + global mean), see the updates below.
+- `tests/bench_training.py`: FC180, several `--batch-size` values, peak GPU memory, `--config` for the model block,
+  `--loaders`. Tests: `tests/test_fc180_support.py`, `tests/test_fc180_pipeline.py`, more in `test_make_fc180_csv.py`.
+- `requirements.txt`: `pyarrow`.
+
+**Update (2026-12-08, user decisions): old cluster, FC180 only, 3 seeds, no node-stats runs.** Work is back on the old
+cluster (`/scratch/bng/cartbind/...`; the FC180 file is in the shared scratch). `configs/topk_gat_fc180.yaml`: data
+`/scratch/bng/cartbind/data/UKB_new_data/combined_data_FC180_rowz_no_outliers`, output
+`/scratch/bng/cartbind/data/RL_outputs/topk_gat_fc180`, `eid_dir` / `region_dir` from `topk.yaml`, `sweep.fc: [FC180]`,
+**`sweep.seeds: [0, 1, 2]`** (6 keep levels × 3 seeds = 18 runs), `training.batch_size: 32` placeholder. No FC21 / FC55
+reruns for now (FC55 on the same subjects stays possible with `--fc FC55 FC180`). The node-stats config is kept but not
+run. `make_fc180_csv.py` defaults now use the `/scratch` paths (seed files still from the dflab folder, `--sbc-dir`).
+
+Cluster steps (old cluster, repo folder):
+```bash
+pip install --no-cache-dir pyarrow
+python -u data_prep/make_fc180_csv.py --test GF --workers 8 --overwrite 2>&1 | tee ../fc180_gf.log   # expect low_qc 7, 28,255 rows
+python tests/bench_training.py --device cuda --fc FC180 --models gatv2 --loaders tensor --keep 1.0 --subjects 28000 \
+    --batch-size 16 32 64 --epochs 1 --config configs/topk_gat_fc180.yaml        # → training.batch_size
+python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml --keep 1.0 0.2 --seeds 0 --max-subjects 2000 --max-epochs 3   # smoke
+python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml              # full: 18 runs
+```
+
+**Update (2026-12-08, later, user decision): the run uses the summaries removed by row z-scoring.**
+`configs/topk_gat_fc180_stats.yaml` (base `topk_gat_fc180.yaml`, output `.../RL_outputs/topk_gat_fc180_stats`):
+`model.node_stats: true` (seed means / SDs as node features) and `FC180_global_mean` added to `demographics.numeric`
+(z-scored on train like age and head motion; config only, no code change). It replaces the unrun
+`topk_gat_fc180_nodestats.yaml`. The plain `topk_gat_fc180.yaml` stays as the later comparison (what the summaries
+add). Reading the results: keep 0.0 is no longer demographics-only but demographics + global mean + seed stats (node
+features reach the readout without edges); keep > 0 shows what the edges add on top.
+
+Open: the FC180 batch size (and whether lr needs to change with it); per-epoch time decides whether the 18-run sweep is
+affordable; FC180 network groupings; the plain-config comparison run; the RL round.

@@ -1,4 +1,4 @@
-"""Build combined_data_{TEST}_no_outliers.csv with FC180 (Glasser HCP-MMP1.0, left+right merged, 180 regions).
+"""Build combined_data_{TEST}_no_outliers.{csv,parquet} with FC180 (Glasser HCP-MMP1.0, left+right merged, 180 regions).
 
 Source: per-subject seed-based connectivity files {eid}.txt (FSL dual regression, one row per seed region), from
 "Opposing brain signatures of sleep in task-based and resting-state conditions" (doi 10.1038/s41467-023-43737-7).
@@ -12,16 +12,21 @@ order, for the subjects that also have a valid seed-based matrix, and these colu
 
 File format (checked on samples of the files): rows are labelled ("V1_ROI ...") and in a varying order; columns are
 in Glasser order in every file; some files repeat rows as identical copies (the first copy is kept); a few have an
-empty or NaN seed row (the file is dropped).
+empty or NaN seed row (the file is dropped). Subjects whose seeds rarely have their own region as the strongest column
+(QC fraction < --min-diag-frac, default 0.3) are dropped as well: their column order or data is suspect.
 
 Edge values (--edge-value):
   rowz (default): z-score each row over its 179 off-diagonal entries (removes each seed's offset and scale), then
                   average the two directions, (Z + Z^T) / 2.
   raw:            average the raw directions, (M + M^T) / 2.
 
+Output: a CSV (human-readable, ~6 GB) and a Parquet copy (same columns; FC180 columns as float32, which is what the
+loader makes of the CSV values) that common/data.py reads much faster, column subsets only.
+
 Prints aggregate counts only (no EIDs). Run on the cluster, e.g.
-  python -u data_prep/make_fc180_csv.py --test GF --limit 200 --workers 4    # smoke test (writes *_limit200.csv)
-  python -u data_prep/make_fc180_csv.py --test GF --workers 8                # full run (~5 GB CSV)
+  python -u data_prep/make_fc180_csv.py --test GF --limit 200 --workers 4    # smoke test (writes *_limit200.*)
+  python -u data_prep/make_fc180_csv.py --test GF --workers 8                # full run
+  python data_prep/make_fc180_csv.py --write-region-file region_names/FC180_regions.txt   # edge list for the configs
 """
 import argparse
 import os
@@ -34,8 +39,10 @@ import numpy as np
 import pandas as pd
 
 SBC_DIR = '/external/rprshnas01/netdata_kcni/dflab/team/ma/ukb/imaging/seed_based_correlation'
-OLD_DIR = '/external/rprshnas01/tigrlab/scratch/bng/cartbind/data/UKB_new_data/combined_data_no_outliers'
-OUT_ROOT = '/external/rprshnas01/tigrlab/scratch/bng/cartbind/data/UKB_new_data'
+# Old cluster paths; the same storage is /external/rprshnas01/tigrlab/scratch/bng/... on the new cluster (pass
+# --old-dir / --out-root there). The seed files are read from SBC_DIR (--sbc-dir if mounted elsewhere).
+OLD_DIR = '/scratch/bng/cartbind/data/UKB_new_data/combined_data_no_outliers'
+OUT_ROOT = '/scratch/bng/cartbind/data/UKB_new_data'
 TARGETS = {'GF': 'p20016_i2', 'PAL': 'p20197_i2', 'DSST': 'p23324_i2', 'TMT': 'p6350_i2'}
 
 # Column order of every file = Glasser HCP-MMP1.0 index order (recovered from the data: each seed's strongest
@@ -103,14 +110,23 @@ def parse_sbc_file(path, edge_value='rowz'):
     return ('ok_deduplicated' if n_lines > N else 'ok'), vec, diag_frac
 
 
+def write_region_file(path):
+    """The FC180 edge columns, one per line: the region-file format read by common.data.parse_region_map."""
+    with open(path, 'w') as fh:
+        fh.write('\n'.join(EDGE_COLS) + '\n')
+
+
 def _job(args):
     eid, path, edge_value = args
     return (eid,) + parse_sbc_file(path, edge_value)
 
 
-def output_path(out_root, test, edge_value, limit=None):
+FORMATS = ('csv', 'parquet')
+
+
+def output_path(out_root, test, edge_value, limit=None, fmt='csv'):
     out_dir = os.path.join(out_root, f'combined_data_FC180_{edge_value}_no_outliers')
-    name = f'combined_data_{test}_no_outliers' + (f'_limit{limit}' if limit else '') + '.csv'
+    name = f'combined_data_{test}_no_outliers' + (f'_limit{limit}' if limit else '') + f'.{fmt}'
     return os.path.join(out_dir, name)
 
 
@@ -118,21 +134,34 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--test', default='GF', choices=list(TARGETS))
     ap.add_argument('--edge-value', default='rowz', choices=list(EDGE_VALUES))
+    ap.add_argument('--formats', nargs='+', default=list(FORMATS), choices=list(FORMATS))
+    ap.add_argument('--min-diag-frac', type=float, default=0.3,
+                    help='drop subjects whose fraction of seeds with their own region as strongest column is lower')
     ap.add_argument('--workers', type=int, default=8)
-    ap.add_argument('--limit', type=int, default=None, help='first N subjects only (smoke test, writes *_limitN.csv)')
+    ap.add_argument('--limit', type=int, default=None, help='first N subjects only (smoke test, writes *_limitN.*)')
     ap.add_argument('--overwrite', action='store_true')
     ap.add_argument('--sbc-dir', default=SBC_DIR, help='folder of per-subject {eid}.txt seed-based files')
     ap.add_argument('--old-dir', default=OLD_DIR, help='folder of the FC21/FC55 combined_data_{TEST}_no_outliers.csv')
-    ap.add_argument('--out-root', default=OUT_ROOT, help='the CSV goes to {out-root}/combined_data_FC180_{edge}_no_outliers/')
-    ap.add_argument('--chunk-rows', type=int, default=1000, help='rows written per CSV chunk')
+    ap.add_argument('--out-root', default=OUT_ROOT, help='output goes to {out-root}/combined_data_FC180_{edge}_no_outliers/')
+    ap.add_argument('--chunk-rows', type=int, default=1000, help='rows converted / written per CSV chunk')
+    ap.add_argument('--write-region-file', metavar='PATH',
+                    help='only write the FC180 edge list (region-file format) to PATH and exit')
     a = ap.parse_args(argv)
 
-    out_path = output_path(a.out_root, a.test, a.edge_value, a.limit)
+    if a.write_region_file:
+        write_region_file(a.write_region_file)
+        print(f'wrote {len(EDGE_COLS)} FC180 edges -> {a.write_region_file}')
+        return a.write_region_file
+
+    out_paths = {fmt: output_path(a.out_root, a.test, a.edge_value, a.limit, fmt) for fmt in a.formats}
     old_path = os.path.join(a.old_dir, f'combined_data_{a.test}_no_outliers.csv')
-    if os.path.abspath(out_path) == os.path.abspath(old_path):
+    if any(os.path.abspath(p) == os.path.abspath(old_path) for p in out_paths.values()):
         sys.exit('refusing to write over the FC21/FC55 CSV')
-    if os.path.exists(out_path) and not a.overwrite:
-        sys.exit(f'{out_path} exists (pass --overwrite)')
+    existing = [p for p in out_paths.values() if os.path.exists(p)]
+    if existing and not a.overwrite:
+        sys.exit(f'{existing[0]} exists (pass --overwrite)')
+    if 'parquet' in a.formats:
+        import pyarrow  # noqa: F401  (fail before the slow part if it is missing)
 
     t0 = time.time()
     old = pd.read_csv(old_path)
@@ -157,10 +186,13 @@ def main(argv=None):
 
     def collect(results):
         for k, (eid, st, vec, dfrac) in enumerate(results, 1):
+            if vec is not None:
+                diag.append(dfrac)
+                if dfrac < a.min_diag_frac:
+                    st, vec = 'low_qc', None
             status[st] += 1
             if vec is not None:
                 vecs[eid] = vec
-                diag.append(dfrac)
             if k % 2000 == 0:
                 print(f'  {k}/{len(jobs)} files read ({time.time() - t0:.0f} s)', flush=True)
 
@@ -171,28 +203,47 @@ def main(argv=None):
         collect(map(_job, jobs))
 
     print('file status:', dict(status.most_common()), flush=True)
+    if diag:
+        d = np.array(diag)
+        print(f'QC, fraction of seeds whose strongest column is their own region (readable files): '
+              f'p1 {np.percentile(d, 1):.3f}, p5 {np.percentile(d, 5):.3f}, median {np.median(d):.3f}; '
+              f'below {a.min_diag_frac}: {(d < a.min_diag_frac).sum()} (dropped)', flush=True)
     if not vecs:
         sys.exit('no usable FC180 files')
-    diag = np.array(diag)
-    print(f'QC, fraction of seeds whose strongest column is their own region: p1 {np.percentile(diag, 1):.3f}, '
-          f'p5 {np.percentile(diag, 5):.3f}, median {np.median(diag):.3f}; subjects below 0.3: {(diag < 0.3).sum()}',
-          flush=True)
 
     kept = [e for e in eids if e in vecs]                   # old CSV row order
-    base = old.set_index('eid').loc[kept]
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    tmp = out_path + '.tmp'
+    base = old.set_index('eid').loc[kept].reset_index()
+    del old
+    # Values rounded to 6 decimals (float64, as written to the CSV); the Parquet copy stores them as float32
+    values32 = np.empty((len(kept), len(NEW_COLS)), dtype=np.float32)
+    os.makedirs(os.path.dirname(next(iter(out_paths.values()))), exist_ok=True)
+    csv_tmp = out_paths['csv'] + '.tmp' if 'csv' in out_paths else None
     for start in range(0, len(kept), a.chunk_rows):
-        ids = kept[start:start + a.chunk_rows]
-        block = np.round(np.stack([vecs.pop(e) for e in ids]).astype(np.float64), 6)
-        chunk = pd.concat([base.loc[ids].reset_index(), pd.DataFrame(block, columns=NEW_COLS)], axis=1)
-        chunk.to_csv(tmp, mode='w' if start == 0 else 'a', header=start == 0, index=False)
-    os.replace(tmp, out_path)
+        stop = min(start + a.chunk_rows, len(kept))
+        block = np.round(np.stack([vecs.pop(e) for e in kept[start:stop]]).astype(np.float64), 6)
+        values32[start:stop] = block
+        if csv_tmp:
+            chunk = pd.concat([base.iloc[start:stop].reset_index(drop=True),
+                               pd.DataFrame(block, columns=NEW_COLS)], axis=1)
+            chunk.to_csv(csv_tmp, mode='w' if start == 0 else 'a', header=start == 0, index=False)
+    if csv_tmp:
+        os.replace(csv_tmp, out_paths['csv'])
+        ncols = pd.read_csv(out_paths['csv'], nrows=1).shape[1]
+        print(f"wrote {len(kept)} rows x {ncols} cols ({len(EDGE_COLS)} FC180 edges) -> {out_paths['csv']} "
+              f"({os.path.getsize(out_paths['csv']) / 1e9:.2f} GB, {time.time() - t0:.0f} s)", flush=True)
 
-    ncols = pd.read_csv(out_path, nrows=1).shape[1]
-    print(f'wrote {len(kept)} rows x {ncols} cols ({len(EDGE_COLS)} FC180 edges) -> {out_path} '
-          f'({os.path.getsize(out_path) / 1e9:.2f} GB, {time.time() - t0:.0f} s total)')
-    return out_path
+    if 'parquet' in out_paths:
+        import pyarrow.parquet as pq
+        table = pd.concat([base, pd.DataFrame(values32, columns=NEW_COLS)], axis=1)
+        tmp = out_paths['parquet'] + '.tmp'
+        table.to_parquet(tmp, index=False, engine='pyarrow')
+        del table
+        os.replace(tmp, out_paths['parquet'])
+        schema = pq.read_schema(out_paths['parquet'])
+        print(f"wrote {len(kept)} rows x {len(schema.names)} cols -> {out_paths['parquet']} "
+              f"({os.path.getsize(out_paths['parquet']) / 1e9:.2f} GB, {time.time() - t0:.0f} s total)", flush=True)
+
+    return out_paths['csv'] if 'csv' in out_paths else out_paths['parquet']
 
 
 if __name__ == '__main__':

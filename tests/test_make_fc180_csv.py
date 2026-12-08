@@ -1,4 +1,6 @@
 """data_prep/make_fc180_csv.py on synthetic seed-based files (no real data)."""
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,9 +19,12 @@ def fake_matrix(seed):
     return M
 
 
-def write_sbc(path, M, order=None, repeat=(), empty=None, nan_row=None, drop_label=None):
-    """Write M as a seed-based file: row labels first, rows in `order`, values in Glasser column order."""
+def write_sbc(path, M, order=None, repeat=(), empty=None, nan_row=None, drop_label=None, col_perm=None):
+    """Write M as a seed-based file: row labels first, rows in `order`, values in Glasser column order
+    (or permuted by col_perm, to fake a file whose columns are not in Glasser order)."""
     order = list(range(N)) if order is None else list(order)
+    if col_perm is not None:
+        M = M[:, col_perm]
     lines = []
     for i in list(order) + list(repeat):
         label = mk.LABELS[i]
@@ -131,8 +136,39 @@ def test_main_end_to_end(tmp_path, workers):
         np.testing.assert_allclose(got, expected_vec(mats[e]), atol=2e-6)
     assert not (out_root / 'combined_data_FC180_rowz_no_outliers' / 'combined_data_GF_no_outliers.csv.tmp').exists()
 
+    # Parquet copy: same rows and columns; old columns unchanged, FC180 columns = the CSV values as float32
+    pq = pd.read_parquet(mk.output_path(str(out_root), 'GF', 'rowz', fmt='parquet'))
+    assert list(pq.columns) == list(df.columns)
+    pd.testing.assert_frame_equal(pq[old.columns], df[old.columns])
+    assert (pq[mk.NEW_COLS].dtypes == np.float32).all()
+    np.testing.assert_array_equal(pq[mk.NEW_COLS].to_numpy(), df[mk.NEW_COLS].to_numpy(dtype=np.float32))
+
     with pytest.raises(SystemExit):                                     # no silent overwrite
         mk.main(argv)
     limited = mk.main(argv + ['--limit', '1'])
     assert limited.endswith('combined_data_GF_no_outliers_limit1.csv')
     assert pd.read_csv(limited)['eid'].tolist() == [1000004]
+    assert os.path.exists(limited[:-4] + '.parquet')
+
+
+def test_low_qc_subjects_dropped(tmp_path):
+    sbc, old_dir, out_root = tmp_path / 'sbc', tmp_path / 'old', tmp_path / 'out'
+    sbc.mkdir(), old_dir.mkdir()
+    write_sbc(sbc / '1000001.txt', fake_matrix(1))
+    write_sbc(sbc / '1000002.txt', fake_matrix(2), col_perm=np.random.default_rng(0).permutation(N))  # QC ~ 0
+    pd.DataFrame({'eid': [1000001, 1000002], 'p20016_i2': [5, 6]}).to_csv(
+        old_dir / 'combined_data_GF_no_outliers.csv', index=False)
+    argv = ['--sbc-dir', str(sbc), '--old-dir', str(old_dir), '--out-root', str(out_root), '--workers', '1',
+            '--formats', 'csv']
+    assert pd.read_csv(mk.main(argv))['eid'].tolist() == [1000001]
+    assert not os.path.exists(mk.output_path(str(out_root), 'GF', 'rowz', fmt='parquet'))   # csv only
+    kept = mk.main(argv + ['--overwrite', '--min-diag-frac', '0'])
+    assert pd.read_csv(kept)['eid'].tolist() == [1000001, 1000002]
+
+
+def test_committed_region_file_matches_edge_columns(tmp_path):
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'region_names',
+                           'FC180_regions.txt')) as f:
+        assert f.read().splitlines() == mk.EDGE_COLS
+    path = mk.main(['--write-region-file', str(tmp_path / 'r.txt')])
+    assert open(path).read().splitlines() == mk.EDGE_COLS

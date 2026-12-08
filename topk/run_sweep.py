@@ -83,8 +83,14 @@ def select_edges(prepared, keep_frac, mask):
 def build_split_graphs(prepared, top_idx, edge_list, num_nodes, self_loop_weight, graph_format='gcn_norm'):
     return {name: build_graphs(prepared[name]['edge_vals'], top_idx[name], prepared[name]['demo'],
                                prepared[name]['y'], prepared[name]['eids'], edge_list, num_nodes, self_loop_weight,
-                               graph_format=graph_format)
+                               graph_format=graph_format, node_feats=prepared[name].get('node_feats'))
             for name in SPLITS}
+
+
+def node_stat_dim(prepared):
+    """Number of per-node stats in the prepared splits (model.node_stats), 0 without."""
+    feats = prepared['train'].get('node_feats')
+    return 0 if feats is None else int(feats.shape[-1])
 
 
 def loader_kind(train_cfg):
@@ -100,6 +106,19 @@ def stage_graphs(graphs, train_cfg, device):
     if loader_kind(train_cfg) == 'pyg':
         return graphs
     return {name: GraphTensors(graphs[name], device) for name in SPLITS}
+
+
+def stage_split(prepared, top_idx, edge_list, num_nodes, self_loop_weight, graph_format, train_cfg, device):
+    """Per-split data for make_loaders straight from the prepared arrays: GraphTensors.from_arrays for
+    training.loader=tensor (no per-subject Data objects; needed for FC180), PyG Data lists for pyg. Gives the same
+    batches as stage_graphs(build_split_graphs(...))."""
+    if loader_kind(train_cfg) == 'pyg':
+        return build_split_graphs(prepared, top_idx, edge_list, num_nodes, self_loop_weight, graph_format)
+    return {name: GraphTensors.from_arrays(prepared[name]['edge_vals'], top_idx[name], prepared[name]['demo'],
+                                           prepared[name]['y'], prepared[name]['eids'], edge_list, num_nodes,
+                                           self_loop_weight, graph_format, device,
+                                           node_feats=prepared[name].get('node_feats'))
+            for name in SPLITS}
 
 
 def make_loaders(staged, batch_size, num_workers, generator):
@@ -197,15 +216,14 @@ def run_one(cfg, fc_type, test, mask, keep_frac, seed, prepared, preprocessors, 
     num_edges = len(arrays['edge_list'])
 
     top_idx, shared = select_edges(prepared, keep_frac, mask)
-    graphs = build_split_graphs(prepared, top_idx, arrays['edge_list'], num_nodes, cfg['graph']['self_loop_weight'],
-                                graph_format(cfg['model']))
-
-    staged = stage_graphs(graphs, train_cfg, device)
+    staged = stage_split(prepared, top_idx, arrays['edge_list'], num_nodes, cfg['graph']['self_loop_weight'],
+                         graph_format(cfg['model']), train_cfg, device)
 
     def build(attempt_seed):   # the split and graphs are fixed; a retry only changes initialisation and shuffling
         generator = set_deterministic_training(attempt_seed)
         loaders = make_loaders(staged, train_cfg['batch_size'], train_cfg['num_workers'], generator)
-        return build_model(cfg['model'], num_nodes, demo_dim=prepared['train']['demo'].shape[1]), loaders
+        return build_model(cfg['model'], num_nodes, demo_dim=prepared['train']['demo'].shape[1],
+                           node_stat_dim=node_stat_dim(prepared)), loaders
 
     model, result = fit_with_retry(build, train_cfg, device, preprocessors['y'], seed, expect_fc=keep_frac > 0)
 
@@ -217,7 +235,7 @@ def run_one(cfg, fc_type, test, mask, keep_frac, seed, prepared, preprocessors, 
         yaml.safe_dump(snapshot(cfg, fc=fc_type, test=test, mask=mask, keep_frac=keep_frac, seed=seed), f,
                        sort_keys=False)
 
-    row = result_row(fc_type, test, mask, keep_frac, num_edges, seed, split_seed, graphs, result['best_epoch'],
+    row = result_row(fc_type, test, mask, keep_frac, num_edges, seed, split_seed, staged, result['best_epoch'],
                      result['epochs_run'], result['metrics'], result['minutes'])
     row.update(attempts=result['attempts'], escaped_plateau=result['escaped_plateau'])
     write_json(os.path.join(run_dir, 'metrics.json'), row)   # written last: marks the run as complete
@@ -257,7 +275,8 @@ def main():
             print(f"[{test}] All runs complete, skipping")
             continue
 
-        df = load_subject_table(test, cfg, args.max_subjects)
+        df = load_subject_table(test, cfg, args.max_subjects,
+                                fc_types=sorted({fc for fc, _, _, _ in pending}, key=fc_types.index))
         eids = df.index.to_numpy()
         for split_seed in sorted({split_seed_for(s) for _, _, _, s in pending}):
             split_pending = [p for p in pending if split_seed_for(p[3]) == split_seed]

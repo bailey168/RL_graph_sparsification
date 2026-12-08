@@ -11,11 +11,15 @@ class _GraphNet(torch.nn.Module):
     Mirrors GATv2ConvNet in others/gnn/architectures_normal.py. Subclasses supply the conv layer through
     `make_conv(in_dim, out_dim)` and implement forward(). Module creation order (embedding, convs, norms,
     pool, demographics, head) and parameter names are fixed so existing GCN checkpoints still load.
+
+    node_stat_dim > 0 (model.node_stats, e.g. FC180 seed means / SDs): per-node inputs data.node_feats (nodes, S)
+    are projected to embedding_dim and added to the node-ID embedding. The projection is created after everything
+    else, so with node_stat_dim = 0 the parameters, their initialisation and old checkpoints are unchanged.
     """
 
     def __init__(self, make_conv, num_nodes, embedding_dim, hidden_channels, gnn_num_layers,
                  classifier_hidden_dims, node_dropout, classifier_dropout, pooling='attention',
-                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0):
+                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0):
         super().__init__()
         self.gnn_num_layers = gnn_num_layers
         self.node_dropout = node_dropout
@@ -67,6 +71,19 @@ class _GraphNet(torch.nn.Module):
 
         self._initialize_weights()
 
+        self.node_stat_proj = None
+        if node_stat_dim > 0:   # same scale as the node embedding at the start: weights N(0, 0.02), bias 0
+            self.node_stat_proj = torch.nn.Linear(node_stat_dim, embedding_dim)
+            torch.nn.init.normal_(self.node_stat_proj.weight, mean=0.0, std=0.02)
+            torch.nn.init.zeros_(self.node_stat_proj.bias)
+
+    def _node_inputs(self, data):
+        """Node-ID embedding (+ projected node stats). x: (total nodes, embedding_dim)."""
+        x = self.node_embedding(data.x)
+        if self.node_stat_proj is not None:
+            x = x + self.node_stat_proj(data.node_feats)
+        return x
+
     def _initialize_weights(self):
         torch.nn.init.normal_(self.node_embedding.weight, mean=0.0, std=0.02)
 
@@ -107,11 +124,12 @@ class GCNNet(_GraphNet):
 
     def __init__(self, num_nodes, embedding_dim, hidden_channels, gnn_num_layers,
                  classifier_hidden_dims, node_dropout, classifier_dropout, pooling='attention',
-                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0):
+                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0):
         super().__init__(
             lambda i, o: GCNConv(i, o, normalize=False, add_self_loops=False),
             num_nodes, embedding_dim, hidden_channels, gnn_num_layers, classifier_hidden_dims, node_dropout,
-            classifier_dropout, pooling, include_demo, demo_dim, demo_embed_dim, out_dim, edge_dropout)
+            classifier_dropout, pooling, include_demo, demo_dim, demo_embed_dim, out_dim, edge_dropout,
+            node_stat_dim)
 
     def drop_edges(self, edge_index, edge_weight):
         """DropEdge as inverted dropout on the normalized weights: during training, each non-self-loop entry
@@ -123,7 +141,7 @@ class GCNNet(_GraphNet):
         return torch.where(is_edge, F.dropout(edge_weight, p=self.edge_dropout, training=True), edge_weight)
 
     def forward(self, data):
-        x = self.node_embedding(data.x)
+        x = self._node_inputs(data)
         edge_weight = self.drop_edges(data.edge_index, data.edge_weight)
 
         for i, conv in enumerate(self.conv_layers):
@@ -137,6 +155,8 @@ class GCNNet(_GraphNet):
         Every graph shares the node set 0..N-1, so the node embedding is one (N, emb) matrix
         broadcast across the batch. Build adj with graphs.dense_gcn_adj; uses the same weights as forward().
         """
+        if self.node_stat_proj is not None:
+            raise NotImplementedError("forward_dense does not support node stats (model.node_stats) yet")
         B, N, _ = adj.shape
         x = self.node_embedding.weight
         if self.training and self.edge_dropout > 0:   # same DropEdge as forward(); diagonal = self-loops kept
@@ -167,16 +187,17 @@ class GATv2Net(_GraphNet):
 
     def __init__(self, num_nodes, embedding_dim, hidden_channels, gnn_num_layers,
                  classifier_hidden_dims, node_dropout, classifier_dropout, heads=4, pooling='attention',
-                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0):
+                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0):
         super().__init__(
             lambda i, o: GATv2Conv(i, o, heads=heads, concat=False, edge_dim=1, residual=True,
                                    dropout=edge_dropout, add_self_loops=True, fill_value='mean'),
             num_nodes, embedding_dim, hidden_channels, gnn_num_layers, classifier_hidden_dims, node_dropout,
-            classifier_dropout, pooling, include_demo, demo_dim, demo_embed_dim, out_dim, edge_dropout)
+            classifier_dropout, pooling, include_demo, demo_dim, demo_embed_dim, out_dim, edge_dropout,
+            node_stat_dim)
         self.heads = heads
 
     def forward(self, data):
-        x = self.node_embedding(data.x)
+        x = self._node_inputs(data)
         for i, conv in enumerate(self.conv_layers):
             x = self._post_conv(i, conv(x, data.edge_index, edge_attr=data.edge_attr))
         return self._readout(self._pool(x, data.batch), data.demographics)
@@ -199,7 +220,8 @@ def graph_format(model_cfg):
     return GRAPH_FORMATS[model_type(model_cfg)]
 
 
-def build_model(model_cfg, num_nodes, demo_dim):
+def build_model(model_cfg, num_nodes, demo_dim, node_stat_dim=0):
+    """node_stat_dim: number of per-node stats (data.node_feats columns); 0 = node-ID embedding only."""
     kind = model_type(model_cfg)
     kwargs = dict(
         num_nodes=num_nodes,
@@ -214,6 +236,7 @@ def build_model(model_cfg, num_nodes, demo_dim):
         demo_dim=demo_dim,
         demo_embed_dim=model_cfg['demo_embed_dim'],
         edge_dropout=model_cfg.get('edge_dropout', 0.0),
+        node_stat_dim=node_stat_dim,
     )
     if kind == 'gatv2':
         kwargs['heads'] = model_cfg['heads']
