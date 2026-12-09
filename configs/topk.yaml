@@ -48,6 +48,10 @@ split:
 graph:
   edge_value: standardized  # raw | standardized  -> signed value carried by kept edges (z-score fit on pre-sparsified train edges)
   self_loop_weight: 1.0
+  edge_features: [z]        # 2026-12-09: values each kept edge carries. [z] = the single edge value above (unchanged
+                            # behaviour). GATv2 only: any of z, sign (sign of raw FC), abs (|raw FC| / train RMS), e.g.
+                            # [z, sign, abs] or [sign, abs] (= raw FC split in two); needs edge_value: standardized.
+                            # The GCN takes one weight per edge: use edge_value: raw for raw-FC weights instead
 
 sweep:
   fc: [FC55]              # FC types to run (must be keys of fc_types); --fc overrides
@@ -72,6 +76,8 @@ model:
   pooling: attention      # attention | mean
   include_demo: true
   demo_embed_dim: 8
+  residual: false         # GCN only (2026-12-09): conv(x) + skip(x) in every layer, like GATv2's residual=True
+                          # (GATv2 is always residual). false = the original GCN, bit-identical
   node_stats: false       # true: add each node's stats (fc_types.<FC>.node_stat_prefixes, z-scored on train) to its
                           # node-ID embedding through a linear projection. FC180 only; top-K only (not RL yet)
 

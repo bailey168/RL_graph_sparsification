@@ -265,6 +265,29 @@ def test_rl_pipeline_end_to_end(tmp_path):
     # The intact AUC is the agent's own forced path: mean val R² over levels 1..19 of removal_quality
     own = quality[(quality['split'] == 'val') & (quality['order'] == 'agent_lam0.02') & quality['level'].between(1, 19)]
     assert importance.loc[importance['run'] == 'lam0.02', 'auc'].iloc[0] == pytest.approx(own['r2'].mean(), abs=1e-6)
+    # Similarity to top-K (2026-12-09): forced levels 1..19 per run and split, plus the agent's own greedy masks
+    sim = pd.read_csv(summary / 'topk_similarity_FC21_GF.csv')
+    assert set(sim['run']) == {'random', 'lam0', 'lam0_keep80', 'lam0.02', 'lam0.02_bs8', 'lam0.02_v3z'}
+    forced = sim[sim['scope'] == 'forced']
+    for (run, split), g in forced.groupby(['run', 'split']):
+        assert sorted(g['level']) == list(range(1, 20)), (run, split)
+    # forced keep levels follow the schedule, the same for the agents and the random order
+    keep_by_level = forced.groupby('level')['keep_frac'].nunique()
+    assert (keep_by_level == 1).all()
+    greedy_rows = sim[sim['scope'] == 'greedy']
+    assert len(greedy_rows) == 5 * 2 and set(greedy_rows['greedy_stop']) == {'threshold'}
+    k80 = greedy_rows[greedy_rows['run'] == 'lam0_keep80']
+    assert k80['keep_frac'].to_numpy() == pytest.approx(0.8)
+    # the agent's greedy keep matches greedy_rules (same rule, same masks)
+    g = rules[(rules['run'] == 'lam0_keep80') & (rules['rule'] == 'threshold')].set_index('split')['keep_frac_mean']
+    assert k80.set_index('split')['keep_frac'].to_dict() == pytest.approx(g.to_dict(), abs=1e-6)
+    rand = forced[forced['run'] == 'random']
+    assert rand['excess_top_fc'].abs().max() < 0.15   # random order: no closer to top-K than chance
+    for col in ('excess_top_fc', 'excess_top_z', 'excess_shared'):
+        assert forced[col].between(-1.0001, 1.0001).all(), col
+    assert forced[['pairwise_jaccard_agent', 'pairwise_jaccard_top_fc']].stack().between(0, 1).all()
+    assert sim.loc[sim['run'] != 'random', 'spearman_removal_vs_absfc_mean'].between(-1, 1).all()
+    assert (summary / 'topk_similarity_FC21_GF.png').exists()
 
     proc = subprocess.run([sys.executable, os.path.join(ROOT, 'rl', 'summarize.py'), '--config',
                            os.path.join(ROOT, 'configs', 'rl.yaml'), '--set', f'paths.output_dir={tmp_path / "out"}',
@@ -296,7 +319,7 @@ def test_rl_pipeline_end_to_end(tmp_path):
     files = sorted(str(p.relative_to(exported)) for p in exported.rglob('*') if p.is_file())
     for f in ('removal_quality_FC21_GF.csv', 'removal_objective_FC21_GF.csv', 'greedy_rules_FC21_GF.csv',
               'fixed_keep_FC21_GF.csv', 'agent_runs_FC21_GF.csv',
-              'agent_curves_FC21_GF.csv', 'feature_importance_FC21_GF.csv'):
+              'agent_curves_FC21_GF.csv', 'feature_importance_FC21_GF.csv', 'topk_similarity_FC21_GF.csv'):
         assert f'summary/{f}' in files, files
     for f in files:
         if f.endswith('.csv'):

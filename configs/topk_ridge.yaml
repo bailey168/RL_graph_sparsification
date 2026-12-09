@@ -1,0 +1,7 @@
+# Ridge regression reference for the top-K sweep (topk/ridge_baseline.py, 2026-12-09): the top-K-masked z-scored edges
+# (dropped = 0) + demographics, alpha chosen on val. Same data, per-seed splits (seeds 0-4), keep levels and personal
+# masks as the GATv2 / GCN v2 baselines (inherited from topk_gat.yaml); the model / training blocks are unused.
+base: topk_gat.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_ridge

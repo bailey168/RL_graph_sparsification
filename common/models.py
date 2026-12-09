@@ -120,16 +120,32 @@ class _GraphNet(torch.nn.Module):
 
 class GCNNet(_GraphNet):
     """GCNConv model. Edge weights are expected to be pre-normalized (see graphs.signed_gcn_norm), so
-    GCNConv runs with normalize=False and add_self_loops=False."""
+    GCNConv runs with normalize=False and add_self_loops=False.
+
+    residual (model.residual, 2026-12-09): every conv layer becomes conv(x) + skip(x), before BatchNorm / ELU, with
+    skip = identity when the dims match, else a bias-free Linear (like GATv2Conv(residual=True)). The skip modules are
+    created after every other module, so with residual off the parameters, initialisation and checkpoints are
+    unchanged.
+    """
 
     def __init__(self, num_nodes, embedding_dim, hidden_channels, gnn_num_layers,
                  classifier_hidden_dims, node_dropout, classifier_dropout, pooling='attention',
-                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0):
+                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0,
+                 residual=False):
         super().__init__(
             lambda i, o: GCNConv(i, o, normalize=False, add_self_loops=False),
             num_nodes, embedding_dim, hidden_channels, gnn_num_layers, classifier_hidden_dims, node_dropout,
             classifier_dropout, pooling, include_demo, demo_dim, demo_embed_dim, out_dim, edge_dropout,
             node_stat_dim)
+        self.skips = None
+        if residual:
+            dims = [embedding_dim] + [hidden_channels] * (gnn_num_layers - 1)
+            self.skips = torch.nn.ModuleList([
+                torch.nn.Identity() if d == hidden_channels else torch.nn.Linear(d, hidden_channels, bias=False)
+                for d in dims])
+
+    def _skip(self, i, x):
+        return 0 if self.skips is None else self.skips[i](x)
 
     def drop_edges(self, edge_index, edge_weight):
         """DropEdge as inverted dropout on the normalized weights: during training, each non-self-loop entry
@@ -145,7 +161,7 @@ class GCNNet(_GraphNet):
         edge_weight = self.drop_edges(data.edge_index, data.edge_weight)
 
         for i, conv in enumerate(self.conv_layers):
-            x = self._post_conv(i, conv(x, data.edge_index, edge_weight=edge_weight))
+            x = self._post_conv(i, conv(x, data.edge_index, edge_weight=edge_weight) + self._skip(i, x))
 
         return self._readout(self._pool(x, data.batch), data.demographics)
 
@@ -164,7 +180,7 @@ class GCNNet(_GraphNet):
             adj = torch.where(off_diag, F.dropout(adj, p=self.edge_dropout, training=True), adj)
 
         for i, conv in enumerate(self.conv_layers):
-            x = adj @ conv.lin(x) + conv.bias          # (B, N, H); layer 0 broadcasts (N, H)
+            x = adj @ conv.lin(x) + conv.bias + self._skip(i, x)   # (B, N, H); layer 0 broadcasts (N, H)
             x = self._post_conv(i, x.reshape(B * N, -1)).reshape(B, N, -1)   # BatchNorm wants (nodes, H)
 
         if self.pool is not None:
@@ -178,7 +194,8 @@ class GCNNet(_GraphNet):
 class GATv2Net(_GraphNet):
     """GATv2Conv model: GATv2ConvNet from others/gnn/architectures_normal.py without inject or jumping knowledge.
 
-    Each edge carries its (z-scored) value as a 1-d `edge_attr`, which enters the attention logits only.
+    Each edge carries its (z-scored) value as a 1-d `edge_attr` (or edge_dim features, graph.edge_features), which
+    enters the attention logits only.
     Graphs come without self-loops (graphs.build_graphs(graph_format='edge_attr')); GATv2Conv adds them,
     using the mean incoming edge_attr as their attribute (0 for isolated nodes, e.g. everywhere at keep 0.0).
     Heads are averaged (concat=False), every layer has a residual connection, and `edge_dropout` is GATv2's
@@ -187,9 +204,10 @@ class GATv2Net(_GraphNet):
 
     def __init__(self, num_nodes, embedding_dim, hidden_channels, gnn_num_layers,
                  classifier_hidden_dims, node_dropout, classifier_dropout, heads=4, pooling='attention',
-                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0):
+                 include_demo=True, demo_dim=0, demo_embed_dim=8, out_dim=1, edge_dropout=0.0, node_stat_dim=0,
+                 edge_dim=1):
         super().__init__(
-            lambda i, o: GATv2Conv(i, o, heads=heads, concat=False, edge_dim=1, residual=True,
+            lambda i, o: GATv2Conv(i, o, heads=heads, concat=False, edge_dim=edge_dim, residual=True,
                                    dropout=edge_dropout, add_self_loops=True, fill_value='mean'),
             num_nodes, embedding_dim, hidden_channels, gnn_num_layers, classifier_hidden_dims, node_dropout,
             classifier_dropout, pooling, include_demo, demo_dim, demo_embed_dim, out_dim, edge_dropout,
@@ -220,8 +238,9 @@ def graph_format(model_cfg):
     return GRAPH_FORMATS[model_type(model_cfg)]
 
 
-def build_model(model_cfg, num_nodes, demo_dim, node_stat_dim=0):
-    """node_stat_dim: number of per-node stats (data.node_feats columns); 0 = node-ID embedding only."""
+def build_model(model_cfg, num_nodes, demo_dim, node_stat_dim=0, edge_dim=1):
+    """node_stat_dim: number of per-node stats (data.node_feats columns); 0 = node-ID embedding only.
+    edge_dim: features per edge (len(graph.edge_features)); only GATv2 takes more than 1."""
     kind = model_type(model_cfg)
     kwargs = dict(
         num_nodes=num_nodes,
@@ -240,4 +259,10 @@ def build_model(model_cfg, num_nodes, demo_dim, node_stat_dim=0):
     )
     if kind == 'gatv2':
         kwargs['heads'] = model_cfg['heads']
+        kwargs['edge_dim'] = edge_dim
+    else:
+        if edge_dim != 1:
+            raise ValueError(f"model.type gcn takes one value per edge (its weight), got {edge_dim} edge features; "
+                             f"use graph.edge_features: [z] (graph.edge_value: raw for raw FC weights)")
+        kwargs['residual'] = bool(model_cfg.get('residual', False))
     return MODEL_TYPES[kind](**kwargs)

@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader as IndexLoader
 
-from common.graphs import GRAPH_FORMATS
+from common.graphs import GRAPH_FORMATS, check_edge_vals
 
 EDGE_FEATURES = ('edge_attr', 'edge_weight')
 
@@ -59,11 +59,14 @@ class GraphTensors:
         """The same tensors as GraphTensors(graphs.build_graphs(<same arguments>), device), built in chunks of
         subjects without one PyG Data object per subject (which needs ~20 GB of RAM for FC180 at keep 1.0).
 
-        Arguments as in build_graphs; top_idx must have the same number of kept edges for every subject. The
-        gcn_norm weights repeat signed_gcn_norm's float64 operations in the same order, so values are bit-identical.
+        Arguments as in build_graphs (edge_vals (N, E), or (N, E, F) edge features for edge_attr); top_idx must have
+        the same number of kept edges for every subject. The gcn_norm weights repeat signed_gcn_norm's float64
+        operations in the same order, so values are bit-identical.
         """
         if graph_format not in GRAPH_FORMATS:
             raise ValueError(f"Unknown graph_format '{graph_format}' (expected one of {GRAPH_FORMATS})")
+        check_edge_vals(edge_vals, graph_format)
+        feat_shape = tuple(np.shape(edge_vals)[2:])   # () or (F,)
         top_idx = np.asarray(top_idx)
         n, k = top_idx.shape
         if n == 0:
@@ -78,7 +81,7 @@ class GraphTensors:
         loops = graph_format == 'gcn_norm' and self_loop_weight > 0
         m = 2 * k + (num_nodes if loops else 0)
         edge_index = np.empty((n, 2, m), dtype=np.int16)
-        values = np.empty((n, m), dtype=np.float32)
+        values = np.empty((n, m) + feat_shape, dtype=np.float32)
         src_global, dst_global = edge_list[:, 0], edge_list[:, 1]
         nodes = np.arange(num_nodes)
         for start in range(0, n, chunk_size):
@@ -86,7 +89,8 @@ class GraphTensors:
             idx = top_idx[sl]
             b = idx.shape[0]
             src, dst = src_global[idx], dst_global[idx]                                   # (b, k)
-            w = np.take_along_axis(edge_vals[sl], idx, axis=1).astype(np.float64)
+            take = idx if not feat_shape else idx[:, :, None]
+            w = np.take_along_axis(edge_vals[sl], take, axis=1).astype(np.float64)   # (b, k[, F])
             if graph_format == 'gcn_norm':                      # = signed_gcn_norm, per subject
                 abs_w = np.abs(w)
                 offsets = (np.arange(b) * num_nodes)[:, None]
@@ -117,7 +121,7 @@ class GraphTensors:
 
         to = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
         self.edge_index = to(edge_index)                                                            # (n, 2, m)
-        self.edge_values = to(values if graph_format == 'gcn_norm' else values[:, :, None])   # (n, m[, 1])
+        self.edge_values = to(values if graph_format == 'gcn_norm' or feat_shape else values[:, :, None])  # (n, m[, F])
         self.demographics = to(np.asarray(demo)).float()                                            # (n, D)
         self.y = to(np.asarray(y)).float()                                                          # (n,)
         self.eid = to(np.asarray(eids).astype(np.int64))                                            # (n,)

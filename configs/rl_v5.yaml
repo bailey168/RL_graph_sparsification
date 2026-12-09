@@ -1,0 +1,12 @@
+# RL v5 (2026-12-09): the learned-STOP λ sweep rerun with the median greedy STOP rule for checkpointing, final masks
+# and metrics (v4 agents were checkpointed with the threshold rule, which gives all-or-nothing keeps when P(STOP) is
+# flat). Everything else as v4 (configs/rl.yaml): policy edge features [z, sign, abs], STOP warmup 30, PPO batch 4096,
+# patience 10, the same v3 reward predictor (copy .../rl_ppo_v3/FC55/GF/predictor into v5 before the first agent).
+# λ sweep: 0.04, 0.05, 0.06, 0.07, 0.08 (agents + final GNNs with --skip-if-keep-all).
+base: rl.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v5
+
+rl:
+  greedy_stop: median

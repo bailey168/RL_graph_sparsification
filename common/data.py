@@ -6,6 +6,32 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 SPLITS = ('train', 'val', 'test')
+EDGE_FEATURES = ('z', 'sign', 'abs')
+
+
+def graph_edge_features(cfg):
+    """graph.edge_features (2026-12-09): the values each kept edge carries. Missing = ['z'], the single edge value
+    (graph.edge_value: the per-edge z-score when standardized, raw FC when raw), so every earlier run is unchanged.
+    'sign' = sign of the raw FC (±1), 'abs' = |raw FC| / train RMS of raw FC: the same definitions as the RL policy's
+    edge features (rl.policy.edge_features). More than one feature (or any but z) is GATv2 only (edge_attr), and needs
+    graph.edge_value: standardized, whose train-fitted scaler recovers the raw FC."""
+    feats = list(cfg.get('graph', {}).get('edge_features') or ['z'])
+    bad = [f for f in feats if f not in EDGE_FEATURES]
+    if bad or len(set(feats)) != len(feats):
+        raise ValueError(f"graph.edge_features must be distinct values from {EDGE_FEATURES}, got {feats}")
+    return feats
+
+
+def fc_rms(edge_pre):
+    """Train RMS of the raw FC over all edges, from the edge scaler: sqrt(mean_e(scale² + mean²))."""
+    return float(np.sqrt(np.mean(edge_pre.scale_ ** 2 + edge_pre.mean_ ** 2)))
+
+
+def edge_feature_stack(z, edge_pre, feats):
+    """(N, E, F) float32 edge features from z-scored FC (N, E) and the train-fitted edge scaler."""
+    raw = z.astype(np.float64) * edge_pre.scale_ + edge_pre.mean_
+    cols = {'z': lambda: z, 'sign': lambda: np.sign(raw), 'abs': lambda: np.abs(raw) / fc_rms(edge_pre)}
+    return np.stack([cols[f]().astype(np.float32) for f in feats], axis=-1)
 
 
 def parse_region_map(region_file_path):
@@ -176,7 +202,8 @@ def save_split(eids, split_idx, out_dir, test):
 def prepare_splits(arrays, split_idx, cfg):
     """Fit preprocessors on train only, and return per-split arrays ready for graph building.
 
-    Per split: 'rank_scores' (N, E) = |raw FC| used for top-K, 'edge_vals' (N, E) signed values put on edges,
+    Per split: 'rank_scores' (N, E) = |raw FC| used for top-K, 'edge_vals' (N, E) signed values put on edges
+    ((N, E, F) with graph.edge_features other than [z], see graph_edge_features),
     'demo' (N, D), 'y' (N,) scaled target, 'eids' (N,); with node stats (arrays['X_node']) also 'node_feats'
     (N, nodes, S), z-scored per node and stat on train.
     """
@@ -198,6 +225,10 @@ def prepare_splits(arrays, split_idx, cfg):
     edge_pre = None
     if graph_cfg['edge_value'] == 'standardized':
         edge_pre = preprocessors['edge'] = StandardScaler().fit(arrays['X_raw'][tr])
+    feats = graph_edge_features(cfg)
+    if feats != ['z'] and edge_pre is None:
+        raise ValueError(f"graph.edge_features {feats} need graph.edge_value: standardized (the edge scaler recovers "
+                         f"raw FC from z)")
 
     node_pre = None
     if 'X_node' in arrays:
@@ -208,9 +239,12 @@ def prepare_splits(arrays, split_idx, cfg):
     for name in SPLITS:
         idx = split_idx[name]
         X_raw = arrays['X_raw'][idx]
+        edge_vals = X_raw if edge_pre is None else edge_pre.transform(X_raw).astype(np.float32)
+        if feats != ['z']:
+            edge_vals = edge_feature_stack(edge_vals, edge_pre, feats)
         out[name] = {
             'rank_scores': np.abs(X_raw),
-            'edge_vals': X_raw if edge_pre is None else edge_pre.transform(X_raw).astype(np.float32),
+            'edge_vals': edge_vals,
             'demo': demo_pre.transform(arrays['X_demo'].iloc[idx]).astype(np.float32),
             'y': y_pre.transform(arrays['y'][idx].reshape(-1, 1)).flatten().astype(np.float32),
             'eids': arrays['eids'][idx],

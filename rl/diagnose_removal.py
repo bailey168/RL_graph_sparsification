@@ -22,6 +22,15 @@ Writes to {output_dir}/summary/ (then the aggregate-only export into the repo, c
                                       Re-scores existing agents under the median rule without retraining
   fixed_keep_{FC}_{TEST}.csv          per fixed-keep agent (rl.fixed_keep), split and order: R² and MSE at the agent's
                                       own keep level, next to weakest-|FC|-first and random at the same level
+  topk_similarity_{FC}_{TEST}.csv/.png  (2026-12-09) is the agent's edge choice the top-K rule? Per agent run, split
+                                      and keep level of the forced removal path (scope 'forced'), and at the agent's
+                                      own greedy-stopped masks (scope 'greedy', its own STOP rule): overlap and
+                                      excess = (overlap − keep)/(1 − keep) (0 = random, 1 = identical) against each
+                                      subject's top-|raw FC| (top_fc), top-|z| (top_z) and a population ranking
+                                      (shared); pairwise Jaccard between masks (agent vs top-K: how personal);
+                                      fraction of kept edges with positive FC; retention correlation across edges;
+                                      Spearman ρ between removal step and |raw FC| (> 0: weak edges go first).
+                                      run 'random' = a random order (sanity check: excess ≈ 0). See rl/similarity.py
   feature_importance_{FC}_{TEST}.csv  per agent run and policy edge feature (z / sign / abs, rl.policy.edge_features):
                                       the forced removal path on val with that feature permuted across edges within
                                       each subject. auc = mean val R² over levels 1..n-1 of the path (higher = better
@@ -56,6 +65,7 @@ from rl.masking import removal_schedule, topk_masks
 from rl.policy import GREEDY_STOP_RULES
 from rl.ppo import greedy_metrics, run_greedy
 from rl.predictor import raw_fc_magnitude
+from rl.similarity import keep_topk_by, level_row, removal_rank_corr
 from rl.setup import agent_runs, base_parser, get_device, load_cli_config, load_rl_data, run_tag, stage_dir
 from rl.study import original_scale_metrics, predict_masked
 from rl.train_agent import load_agent, load_frozen_predictor
@@ -234,6 +244,114 @@ def feature_importance(cfg, fc_type, test, data, predictor, runs, device):
     return pd.DataFrame(rows)
 
 
+def raw_fc(subjects, edge_pre):
+    """Signed raw FC (n, E) from the z-scored edge values (inverse of the train-fitted edge scaler)."""
+    as_t = lambda a: torch.as_tensor(a, dtype=subjects.edge_vals.dtype, device=subjects.edge_vals.device)
+    return subjects.edge_vals * as_t(edge_pre.scale_) + as_t(edge_pre.mean_)
+
+
+def population_edge_scores(subjects, edge_pre):
+    """(E,) mean within-subject rank percentile of |raw FC| over the given (train) subjects: a population ranking,
+    nested across keep levels, close to the shared frequency mask (top-K consensus) at every level."""
+    absfc = raw_fc(subjects, edge_pre).abs()
+    return (absfc.argsort(dim=1).argsort(dim=1).float() / absfc.shape[1]).mean(0)
+
+
+def similarity_refs(absfc, absz, shared_scores, k):
+    return {'top_fc': keep_topk_by(absfc, k), 'top_z': keep_topk_by(absz, k),
+            'shared': keep_topk_by(shared_scores.expand_as(absfc), k)}
+
+
+def topk_similarity(cfg, fc_type, test, data, predictor, runs, device):
+    """Rows of topk_similarity_*.csv (see the module docstring and rl/similarity.py)."""
+    n_steps = cfg['rl']['n_steps']
+    schedule = removal_schedule(data.num_edges, n_steps)
+    batch_size = cfg['rl']['ppo']['eval_batch_size']
+    edge_pre = data.preprocessors['edge']
+    shared_scores = population_edge_scores(data.sets['train_agent'], edge_pre)
+    base = {'fc': fc_type, 'test': test}
+    rows = []
+    with torch.no_grad():
+        prepared = {}
+        for split in SPLIT_NAMES:
+            subjects = data.sets[split]
+            raw = raw_fc(subjects, edge_pre)
+            prepared[split] = (subjects, raw, raw.abs(), subjects.edge_vals.abs())
+            generator = torch.Generator().manual_seed(cfg['rl']['seed'] + 8)
+            rand_scores = torch.rand(raw.shape, generator=generator).to(raw.device)
+            for level in range(1, n_steps):
+                k = int(schedule[level])
+                agent = keep_topk_by(rand_scores, k)
+                rows.append({**base, 'run': 'random', 'sparsity_lambda': np.nan, 'variant': '', 'split': split,
+                             'scope': 'forced', 'level': level, 'greedy_stop': '',
+                             **level_row(agent, similarity_refs(raw.abs(), subjects.edge_vals.abs(), shared_scores, k),
+                                         raw, torch.Generator().manual_seed(cfg['rl']['seed'] + 9))})
+        for lam, variant in runs:
+            agent_dir = stage_dir(cfg, fc_type, test, 'agent', lam, variant)
+            policy = load_agent(cfg, data, agent_dir, device)
+            rule = agent_stop_rule(agent_dir)
+            env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
+            keys = {**base, 'run': run_tag(lam, variant), 'sparsity_lambda': lam, 'variant': variant or ''}
+            for split in SPLIT_NAMES:
+                subjects, raw, absfc, absz = prepared[split]
+                run_rows = []
+                removal_step = torch.full(raw.shape, n_steps, dtype=torch.long, device=raw.device)
+                prev = None
+                for level, masks, _ in agent_masks(policy, subjects, schedule, batch_size):
+                    if prev is not None:
+                        removal_step[prev & ~masks] = level - 1
+                    prev = masks.clone()
+                    if 0 < level < n_steps:
+                        k = int(schedule[level])
+                        run_rows.append({**keys, 'split': split, 'scope': 'forced', 'level': level, 'greedy_stop': '',
+                                         **level_row(prev, similarity_refs(absfc, absz, shared_scores, k), raw,
+                                                     torch.Generator().manual_seed(cfg['rl']['seed'] + 9))})
+                rho_mean, rho_sd = removal_rank_corr(removal_step, absfc)
+                greedy_mask = run_greedy(policy, env, subjects, batch_size, rule)['mask'].to(raw.device)
+                k = greedy_mask.sum(1)
+                run_rows.append({**keys, 'split': split, 'scope': 'greedy', 'level': np.nan, 'greedy_stop': rule,
+                                 'keep_frac_sd': (k.float() / data.num_edges).std().item(),
+                                 **level_row(greedy_mask, similarity_refs(absfc, absz, shared_scores, k), raw,
+                                             torch.Generator().manual_seed(cfg['rl']['seed'] + 9))})
+                for row in run_rows:
+                    row.update(spearman_removal_vs_absfc_mean=rho_mean, spearman_removal_vs_absfc_sd=rho_sd)
+                rows += run_rows
+            del policy
+            free_memory()
+    return pd.DataFrame(rows)
+
+
+def plot_similarity(sim, title, out_path):
+    """val, forced path: excess over random vs top-|FC| and vs the population ranking, and how personal the masks
+    are (pairwise Jaccard; dashed = top-K at the same level)."""
+    forced = sim[(sim['scope'] == 'forced') & (sim['split'] == 'val')]
+    runs = list(dict.fromkeys(forced['run']))
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4.8))
+    panels = (('excess_top_fc', 'excess over random vs top-|FC| (1 = top-K)'),
+              ('excess_shared', 'excess over random vs population ranking'),
+              ('pairwise_jaccard_agent', 'pairwise Jaccard between masks (dashed: top-K)'))
+    for ax, (col, label) in zip(axes, panels):
+        for i, run in enumerate(runs):
+            r = forced[forced['run'] == run].sort_values('level')
+            color = 'grey' if run == 'random' else f'C{i % 10}'
+            ax.plot(r['keep_frac'] * 100, r[col], marker='o', ms=3, color=color, label=run,
+                    lw=2 if run == 'random' else 1.2)
+        if col == 'pairwise_jaccard_agent':
+            r = forced[forced['run'] == runs[0]].sort_values('level')
+            ax.plot(r['keep_frac'] * 100, r['pairwise_jaccard_top_fc'], 'k--', lw=2, label='top-K')
+        else:
+            ax.axhline(0, color='grey', ls=':')
+        ax.set_title(label, fontsize=10)
+        ax.set_xlabel('Edges kept (%)')
+        ax.invert_xaxis()
+        ax.grid(alpha=0.3)
+    axes[0].legend(fontsize=7)
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
 def removal_objective(quality, greedy, runs, rules):
     """Per agent run and order: the single keep level (for everyone) with the lowest val objective MSE − λ·(1 − keep),
     its val/test objective, and the agent's own greedy result (under its own greedy STOP rule, rules[run]), all relative
@@ -319,6 +437,7 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     by_rule = greedy_rules(greedy, runs, fixed_levels, cfg['rl']['n_steps'])
     fixed = fixed_keep_comparison(quality, runs, fixed_levels)
     importance = feature_importance(cfg, fc_type, test, data, predictor, runs, device)
+    similarity = topk_similarity(cfg, fc_type, test, data, predictor, runs, device)
 
     out_dir = os.path.join(cfg['paths']['output_dir'], 'summary')
     os.makedirs(out_dir, exist_ok=True)
@@ -332,6 +451,9 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     elif os.path.exists(fixed_path):
         os.remove(fixed_path)   # no fixed-keep agents any more: don't leave a stale table
     importance.to_csv(os.path.join(out_dir, f'feature_importance_{tag}.csv'), index=False)
+    similarity.to_csv(os.path.join(out_dir, f'topk_similarity_{tag}.csv'), index=False)
+    plot_similarity(similarity, f'{fc_type} | {test}: is the agent choosing the top-K edges? (val, forced path)',
+                    os.path.join(out_dir, f'topk_similarity_{tag}.png'))
     plot_quality(quality, f'{fc_type} | {test}: which edges does the agent remove?',
                  os.path.join(out_dir, f'removal_quality_{tag}.png'))
 
@@ -351,9 +473,17 @@ def diagnose(cfg, fc_type, test, device, max_subjects=None):
     print("Feature permutation (val forced-path AUC = mean R² over keep levels; drop > 0: the agent uses it):")
     print(importance[['run', 'feature', 'auc', 'auc_permuted', 'auc_drop', 'p_stop0', 'p_stop0_permuted']]
           .round(4).to_string(index=False))
+    print("Similarity to top-K (val; excess 0 = random, 1 = top-K; greedy = the agent's own stopped masks):")
+    sim_val = similarity[similarity['split'] == 'val']
+    forced_mid = sim_val[(sim_val['scope'] == 'forced') & (sim_val['level'].isin([4, 8, 12, 16]))]
+    print(forced_mid.pivot_table(index='run', columns='level', values='excess_top_fc', sort=False).round(3)
+          .to_string())
+    print(sim_val[sim_val['scope'] == 'greedy'][['run', 'greedy_stop', 'keep_frac', 'excess_top_fc', 'excess_shared',
+                                                 'pairwise_jaccard_agent', 'pairwise_jaccard_top_fc',
+                                                 'spearman_removal_vs_absfc_mean']].round(3).to_string(index=False))
     del predictor, data
     free_memory()
-    return quality, objective, importance, by_rule, fixed
+    return quality, objective, importance, by_rule, fixed, similarity
 
 
 def main():

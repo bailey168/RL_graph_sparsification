@@ -344,7 +344,11 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] RL v4 on the cluster: λ 0 / 0.01 / 0.02 / 0.04 (+ PPO seed 1) / 0.06 / 0.08 agents, final GNNs for λ 0.02–0.08, diagnostic + summary (2026-12-07). See "Results (2026-12-07): RL v4"
 - [x] Greedy STOP rule `rl.greedy_stop: median`, `rl.fixed_keep`, `rl.agent_variant`, per-rule and fixed-keep diagnostic tables (2026-12-07; the two switches ported by hand from the `rl-variant-sweep` branch). See "Change (2026-12-07)"
 - [x] On the cluster (2026-12-07): (A) diagnostic under both greedy rules; (B) z-only + warmup at λ 0.04, PPO seeds 0 / 1; (C) fixed-keep agents at 80 / 60 / 40% (λ 0) with final GNNs. See "Results (2026-12-07, round 2)"
-- [ ] Next runs not decided yet (proposals in "Results (2026-12-07, round 2)"): keep60 rerun with patience 30, λ 0.06 median-rule final GNN, final-GNN seed repeats
+- [x] ~~Next runs not decided yet (proposals in "Results (2026-12-07, round 2)")~~ superseded by the 2026-12-09 batch
+- [x] 2026-12-09 batch code: GCN `model.residual`, `graph.edge_features` (GATv2 top-K), ridge baseline, `compare_runs.py`,
+  `configs/rl_v5.yaml` (median STOP), top-K similarity analysis, `jobs/batch_2026-12-09.sh`. 295 fast tests + slow pass
+- [ ] Run `jobs/batch_2026-12-09.sh` on the cluster, then read the results (see "Change (2026-12-09)")
+- [ ] Refinement rounds (predictor ↔ agent), design agreed but deferred until the v5 λ sweep picks the λ
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -930,3 +934,77 @@ python topk/run_sweep.py --config configs/topk_gcn_v2.yaml --keep 1.0 --seeds 0 
 python topk/run_sweep.py --config configs/topk_gat_fc180.yaml   # 6 runs
 python topk/run_sweep.py --config configs/topk_gcn_v2.yaml      # 30 runs
 ```
+
+## Change (2026-12-09): GCN diagnosis + fix grid, edge features for top-K, median-STOP λ sweep (RL v5), top-K similarity (user decisions)
+
+**GCN top-K v2 (`code_outputs/topk_gcn_v2`) does not seed-collapse; it underfits everywhere.** Test R² ≈ 0.040 at every
+keep > 0 (0.039–0.042; demographics-only 0.031; GATv2 v2 0.075–0.098). Train R² is only 0.045–0.06 (GATv2 0.13–0.18),
+so it is not overfitting. The collapse-retry rule (`min_drop` 0.02, calibrated on GATv2) fired on 29/30 runs, which
+doubled the run time for nothing. FC adds ~0.01 val R², so `flag_collapsed` skips the check and `collapsed_runs.csv`
+is empty. Hypothesis: on dense signed z-score graphs the degree normalisation makes messages tiny (keep 1.0: deg ≈ 44,
+ŵ ≈ z/44), z has mean 0 so neighbour messages cancel on average, and after 3 layers with no residual the conv bias
+drowns them out. keep 0.2 (sparser) is the GCN's best level, which is consistent with that. The GATv2 has
+`residual=True` and softmax attention (no shrinkage); the GCN had no residual.
+
+**Decisions (user, 2026-12-09).**
+| Topic | Decision |
+|---|---|
+| GCN grid | Retry off; 6 keeps × 5 seeds each: 1 layer, 2 layers, DropEdge 0, lr 1e-3 (config only); residual, residual + 2 layers (new `model.residual`); raw signed FC as the GCN weight (`graph.edge_value=raw`), plain and residual. The GCN takes one weight per edge, so raw FC rather than [z, sign, abs] (user decision) |
+| Ridge | Linear reference: ridge on top-K-masked z-edges + demographics, α on val (`topk/ridge_baseline.py`) |
+| GATv2 edge features | `graph.edge_features: [z, sign, abs]` and `[sign, abs]` (= raw FC split into sign and magnitude, no deviation) at keep 1.0 / 0.6 / 0.2 × seeds 0–2; reference `topk_gat_v2` (z only). Top-K only: the RL predictor / final GNN stay [z] (a later design round if this helps) |
+| STOP rule | **median** from now on (v5). The threshold rule does not match the stochastic policy PPO trains: with a flat P(STOP) it gives all-or-nothing keeps (λ 0.06: 4% keep / val R² 0.032 under threshold vs 84% / 0.087 under median) |
+| λ | Fresh median-checkpointed agents at **0.04, 0.05, 0.06, 0.07, 0.08** (≤ 0.02 keeps all under both rules; 0.04 is where pruning starts; 0.08 prunes too deep with a poor remover). Final GNN per λ with `--skip-if-keep-all` |
+| Fixed keep | Not for now (user decision) |
+| Policy features | Keep `[z, sign, abs]` (+0.005–0.006 forced-path AUC over z only in both PPO seeds ≈ 70% of the random → top-K gap; only the feature runs reach top-K level; no deployment cost) |
+| Refinement (deferred) | Agreed design, to run after v5 picks λ (λ 0.06 was the candidate): 2 rounds; fine-tune the reward predictor on **half A only** (the agent never trains on A, and its masks use only FC + demographics) with **only the agent's greedy (median) stopped masks**, warm-started; then fine-tune the agent (warm start) on the new predictor; a fresh final GNN per round. Caveat noted: the reward also scores intermediate states, which stopped masks don't cover; monitor the predictor's R² on random / top-K masks for forgetting. Third round only if round 2 still moves val final-GNN R² by more than ~0.005 |
+| Similarity | New analysis: how close is the agent's choice to top-K at a forced keep level? |
+
+**Code.**
+- `common/models.py`: `GCNNet(residual=...)` / `model.residual` (default false): `conv(x) + skip(x)` before BN/ELU,
+  skip = identity or a bias-free Linear when the dims differ; created after every other module, so with residual off the
+  state dict, init and outputs are bit-identical (tested). `forward_dense` matches. `GATv2Net(edge_dim=...)`;
+  `build_model(..., edge_dim)` (GCN refuses `edge_dim != 1`).
+- `common/data.py`: `graph.edge_features` (`graph_edge_features`, default `[z]` = the configured `edge_value`, unchanged),
+  `fc_rms`, `edge_feature_stack` (same definitions as the RL policy: sign of raw FC, |raw FC| / train RMS; raw from
+  the train edge scaler). `prepare_splits` gives `edge_vals` (N, E, F) for other features (needs `edge_value:
+  standardized`); `rank_scores` (top-K) unchanged. `build_graphs` / `GraphTensors.from_arrays` carry (2k, F) edge
+  attributes (edge_attr format only). `run_sweep` / `run_optuna` pass `edge_dim`. `rl/setup.py` refuses other
+  `graph.edge_features`.
+- `topk/ridge_baseline.py` + `configs/topk_ridge.yaml` (output `topk_ridge`): exact closed-form ridge path from one
+  eigendecomposition (checked against sklearn), α ∈ logspace(−1, 7, 17) chosen on val MSE, test once; results.csv with
+  the run_sweep columns + `alpha`, then the usual summary and export. Recomputed in full on every run.
+- `topk/compare_runs.py`: `--runs LABEL=DIR ...` → `{out}/summary/compare_{metric}_by_keep.csv` (test and train R²,
+  mean ± SD by keep per run) and `compare_{FC}_{TEST}.png`, exported (`code_outputs/topk_compare`).
+- `configs/rl_v5.yaml` (`base: rl.yaml`, `rl.greedy_stop: median`, output `rl_ppo_v5`); v4 reproduction unchanged.
+- `rl/similarity.py` + `rl/diagnose_removal.py` → `topk_similarity_{FC}_{TEST}.csv/.png`: per agent run × split, at
+  every forced level (scope `forced`) and at the agent's own greedy masks (scope `greedy`, its own STOP rule): overlap
+  and **excess = (overlap − keep)/(1 − keep)** (0 = random, 1 = identical) vs each subject's top-|raw FC| (`top_fc`),
+  top-|z| (`top_z`) and a population ranking (`shared`: mean within-subject |FC| rank over half B, ≈ the shared
+  frequency mask at every level); pairwise Jaccard between masks (agent vs top-K: how personal); fraction of kept edges
+  with positive FC; retention correlation across edges; Spearman ρ between removal step and |raw FC| (> 0 = weak edges
+  first). Run `random` = sanity check (excess ≈ 0). Deviation from the plan: the per-network retention difference was
+  replaced by the edge-level retention correlation (the existing `network_retention_*` tables already cover networks).
+- Tests: `tests/test_edge_features.py`, `tests/test_similarity_ridge.py`, similarity checks in
+  `tests/test_rl_pipeline.py`. 295 fast tests + `pytest -m slow` pass.
+
+**Batch (`jobs/batch_2026-12-09.sh`, cluster, tmux, repo folder).** Smoke runs first (2,000 subjects, 3 epochs, own
+dirs; a failed smoke skips only its lane), then three lanes in parallel. Each step is logged to
+`logs/batch_2026-12-09/<step>.log`; failures go to `FAILED.txt` and the lane moves on.
+```bash
+bash jobs/batch_2026-12-09.sh 2>&1 | tee ../batch_2026-12-09.out
+# options: GPU_GCN=0 GPU_GAT=1 GPU_RL=2 (one GPU per lane), RL_LANES=1 / GCN_LANES=1 (if the GPU runs out of memory)
+```
+| lane | steps | estimated time (alone) |
+|---|---|---|
+| GCN | 8 variants, 2 at a time (`topk_gcn_v3_{l1,l2,de0,lr1e-3,res,res-l2,raw,res-raw}`) → ridge (`topk_ridge`) | ~1 h per variant (v2 took ~1.7 h with every run retried), ridge ~15 min |
+| GAT | `topk_gat_v3_zsa`, then `topk_gat_v3_sa` (9 runs each) | ~3 h each |
+| RL-A | v4 diagnostic (adds `topk_similarity` for every v4 agent) → v5 λ 0.06, 0.04, 0.05 (agent + final) | ~15 min + ~1.5–2.3 h per λ |
+| RL-B | v5 λ 0.08, 0.07; after both RL lanes: v5 diagnostic + summary | ~1.5–2.3 h per λ |
+| end | `topk/compare_runs.py` → `topk_compare` (GAT v2 / zsa / sa, GCN v2 + 8 variants, ridge); `test_no_participant_data.py` | minutes |
+
+≈ 25 GPU-hours in total: ~12–16 h wall-clock on one shared GPU, ~6–8 h with one GPU per lane.
+
+Read-outs when back: `grep -c . logs/batch_2026-12-09/FAILED.txt`; `code_outputs/topk_compare/` (does any GCN variant
+leave ~0.04, GCN vs ridge, GATv2 z vs sign+|FC| vs all three); `code_outputs/rl_ppo_v5/summary` (`greedy_rules`,
+`rl_vs_topk`, `agent_runs`: keep and objective per λ under median → the refinement λ); `topk_similarity_FC55_GF.*` in
+`code_outputs/rl_ppo_v4` and `rl_ppo_v5` (excess over random per keep level).

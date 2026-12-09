@@ -16,7 +16,8 @@ import numpy as np
 import torch
 
 from common.config import load_config
-from common.data import SPLITS, extract_arrays, load_subject_table, make_split, node_stats_enabled, prepare_splits
+from common.data import (SPLITS, extract_arrays, graph_edge_features, load_subject_table, make_split,
+                         node_stats_enabled, prepare_splits)
 from rl.masking import SubjectTensors
 from rl.policy import GREEDY_STOP_RULES
 
@@ -60,6 +61,9 @@ def load_cli_config(args):
         raise ValueError("The RL stage expects graph.edge_value: standardized")
     if cfg['model'].get('type') != 'gatv2':
         raise ValueError("The RL stage uses the GATv2 predictor (model.type: gatv2)")
+    if graph_edge_features(cfg) != ['z']:
+        raise NotImplementedError("graph.edge_features other than [z] are top-K only for now: the RL predictor and "
+                                  "final GNN use the z-scored edge value (the policy has rl.policy.edge_features)")
     fc_types = args.fc or cfg['sweep'].get('fc') or list(cfg['fc_types'])
     tests = args.tests or cfg['sweep'].get('tests') or list(cfg['tests'])
     return cfg, fc_types, tests

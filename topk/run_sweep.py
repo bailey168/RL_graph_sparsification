@@ -93,6 +93,12 @@ def node_stat_dim(prepared):
     return 0 if feats is None else int(feats.shape[-1])
 
 
+def edge_feature_dim(prepared):
+    """Features per edge in the prepared splits: 1, or F with graph.edge_features (edge_vals (N, E, F))."""
+    vals = prepared['train']['edge_vals']
+    return 1 if vals.ndim == 2 else int(vals.shape[-1])
+
+
 def loader_kind(train_cfg):
     kind = train_cfg.get('loader', 'tensor')
     if kind not in ('tensor', 'pyg'):
@@ -223,7 +229,7 @@ def run_one(cfg, fc_type, test, mask, keep_frac, seed, prepared, preprocessors, 
         generator = set_deterministic_training(attempt_seed)
         loaders = make_loaders(staged, train_cfg['batch_size'], train_cfg['num_workers'], generator)
         return build_model(cfg['model'], num_nodes, demo_dim=prepared['train']['demo'].shape[1],
-                           node_stat_dim=node_stat_dim(prepared)), loaders
+                           node_stat_dim=node_stat_dim(prepared), edge_dim=edge_feature_dim(prepared)), loaders
 
     model, result = fit_with_retry(build, train_cfg, device, preprocessors['y'], seed, expect_fc=keep_frac > 0)
 

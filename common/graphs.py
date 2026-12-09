@@ -37,11 +37,19 @@ def signed_gcn_norm(src, dst, w, num_nodes, self_loop_weight=1.0):
 GRAPH_FORMATS = ('gcn_norm', 'edge_attr')
 
 
+def check_edge_vals(edge_vals, graph_format):
+    """(N, E) values, or (N, E, F) edge features for the edge_attr format only (a GCN weight is one number)."""
+    if np.ndim(edge_vals) == 3 and graph_format != 'edge_attr':
+        raise ValueError("Several edge features (graph.edge_features) need the edge_attr graph format (GATv2); "
+                         "the GCN takes one weight per edge")
+
+
 def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_loop_weight=1.0,
                  graph_format='gcn_norm', node_feats=None):
     """Build one PyG Data object per subject from its kept edges.
 
-    edge_vals: (N, E) signed values carried by edges; top_idx: (N, k) kept edge indices;
+    edge_vals: (N, E) signed values carried by edges, or (N, E, F) edge features (graph.edge_features; edge_attr
+    format only); top_idx: (N, k) kept edge indices;
     demo: (N, D); y: (N,) scaled target; edge_list: (E, 2) node index pairs.
 
     graph_format 'gcn_norm' (GCNNet): `edge_weight` from signed_gcn_norm, both directions plus self-loops.
@@ -51,6 +59,7 @@ def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_l
     """
     if graph_format not in GRAPH_FORMATS:
         raise ValueError(f"Unknown graph_format '{graph_format}' (expected one of {GRAPH_FORMATS})")
+    check_edge_vals(edge_vals, graph_format)
     x_node = torch.arange(num_nodes, dtype=torch.long)
     demo_t = torch.from_numpy(demo).float().unsqueeze(1)   # (N, 1, D)
     y_t = torch.from_numpy(y).float().unsqueeze(1)          # (N, 1)
@@ -66,7 +75,9 @@ def build_graphs(edge_vals, top_idx, demo, y, eids, edge_list, num_nodes, self_l
             fields = {'edge_weight': torch.from_numpy(edge_weight).float()}
         else:
             edge_index = np.stack([np.concatenate([src, dst]), np.concatenate([dst, src])])
-            fields = {'edge_attr': torch.from_numpy(np.concatenate([w, w])).float().view(-1, 1)}
+            n_feat = 1 if w.ndim == 1 else w.shape[1]
+            attr = np.concatenate([w, w]).reshape(-1, n_feat)    # (2k, F); k may be 0
+            fields = {'edge_attr': torch.from_numpy(attr).float()}
         if node_t is not None:
             fields['node_feats'] = node_t[i]
         data_list.append(Data(

@@ -53,8 +53,8 @@ from common.tuning import (config_from_params, count_states, flatten_values, is_
                            progress_callback, pruner_enabled, pruning_callback, remaining_trials, save_study_outputs,
                            suggest_config)
 from common.utils import set_deterministic_training
-from topk.run_sweep import (append_row, free_memory, keep_dir, make_loaders, node_stat_dim, prepare_fc, result_row,
-                            save_history, save_mask, select_edges, stage_split, write_json)
+from topk.run_sweep import (append_row, edge_feature_dim, free_memory, keep_dir, make_loaders, node_stat_dim,
+                            prepare_fc, result_row, save_history, save_mask, select_edges, stage_split, write_json)
 from topk.sparsify import is_redundant
 from topk.summarize import auto_summarize
 
@@ -78,11 +78,12 @@ def parse_args():
     return parser.parse_args()
 
 
-def train_trial(trial_cfg, staged, demo_dim, num_nodes, seed, device, y_pre, epoch_callback=None, stat_dim=0):
+def train_trial(trial_cfg, staged, demo_dim, num_nodes, seed, device, y_pre, epoch_callback=None, stat_dim=0,
+                edge_dim=1):
     generator = set_deterministic_training(seed)
     train_cfg = trial_cfg['training']
     loaders = make_loaders(staged, train_cfg['batch_size'], train_cfg['num_workers'], generator)
-    model = build_model(trial_cfg['model'], num_nodes, demo_dim, node_stat_dim=stat_dim)
+    model = build_model(trial_cfg['model'], num_nodes, demo_dim, node_stat_dim=stat_dim, edge_dim=edge_dim)
     result = fit(model, loaders, train_cfg, device, y_pre, epoch_callback=epoch_callback)
     return model, result
 
@@ -117,6 +118,7 @@ def run_study(cfg, fc_type, test, mask, keep_frac, prepared, preprocessors, arra
     os.makedirs(study_dir, exist_ok=True)
 
     stat_dim = node_stat_dim(prepared)
+    edge_dim = edge_feature_dim(prepared)
     top_idx, shared = select_edges(prepared, keep_frac, mask)
     staged = stage_split(prepared, top_idx, arrays['edge_list'], num_nodes, cfg['graph']['self_loop_weight'],
                          graph_format(cfg['model']), cfg['training'], device)   # once per study, shared by every trial
@@ -125,7 +127,8 @@ def run_study(cfg, fc_type, test, mask, keep_frac, prepared, preprocessors, arra
         trial_cfg, values = suggest_config(trial, cfg, space)
         try:
             model, result = train_trial(trial_cfg, staged, demo_dim, num_nodes, seed, device, y_pre,
-                                        epoch_callback=pruning_callback(trial), stat_dim=stat_dim)
+                                        epoch_callback=pruning_callback(trial), stat_dim=stat_dim,
+                                        edge_dim=edge_dim)
         except FloatingPointError as e:   # non-finite loss: treat as a bad region of the search space
             trial.set_user_attr('error', repr(e))
             raise optuna.TrialPruned() from e
@@ -160,7 +163,7 @@ def run_study(cfg, fc_type, test, mask, keep_frac, prepared, preprocessors, arra
         # e.g. the process died between writing a checkpoint and Optuna recording the trial
         print(f"  Checkpoint does not match best trial #{best.number}; retraining it (same seed)")
         model, result = train_trial(best_cfg, staged, demo_dim, num_nodes, seed, device, y_pre,
-                                    stat_dim=stat_dim)
+                                    stat_dim=stat_dim, edge_dim=edge_dim)
         write_best_artifacts(study_dir, best.number, model, result)
         saved = read_best_trial(study_dir)
 
