@@ -1,0 +1,7 @@
+test,fc,mask,keep_frac,mean,std,count
+GF,FC180,personal,0.0,0.020746290683746338,,1
+GF,FC180,personal,0.2,-0.03369814157485962,,1
+GF,FC180,personal,0.4,0.03144347667694092,,1
+GF,FC180,personal,0.6,0.029221832752227783,,1
+GF,FC180,personal,0.8,0.021554529666900635,,1
+GF,FC180,personal,1.0,0.0,,1

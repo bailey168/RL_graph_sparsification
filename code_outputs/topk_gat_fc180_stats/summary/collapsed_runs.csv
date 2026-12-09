@@ -1,0 +1,4 @@
+fc,test,mask,keep_frac,seed,val_r2,test_r2,best_epoch,epochs_run,attempts,escaped_plateau
+FC180,GF,personal,0.2,0,-0.009461283683776855,-0.0295637845993042,3,3,1,True
+FC180,GF,personal,0.8,0,0.0340726375579834,0.025688886642456055,25,80,2,False
+FC180,GF,personal,1.0,0,-0.01707303524017334,0.00413435697555542,3,3,1,True
