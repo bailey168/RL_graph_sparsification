@@ -909,3 +909,24 @@ python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml --keep 1.0 0
 python topk/run_sweep.py --config configs/topk_gat_fc180_stats.yaml              # full: 6 runs
 ```
 Open: more seeds; FC180 network groupings; the plain-config comparison run; the RL round.
+
+## Change (2026-12-08): FC180 plain run + FC55 GCN under the GATv2 v2 setup (user request)
+The FC180 stats run (node stats + global mean, seed 0) is done (`code_outputs/topk_gat_fc180_stats`). Next:
+1. **FC180 plain, seed 0** (user choice: neither node stats nor the global mean): `configs/topk_gat_fc180.yaml`, no
+   change needed. Against the stats run it shows what the two summaries add together, and keep 0.0 is demographics-only.
+2. **FC55 GCN, seeds 0–4:** new `configs/topk_gcn_v2.yaml` = `topk_gat.yaml` with only `model.type: gcn` and the output
+   dir (`/scratch/bng/cartbind/data/RL_outputs/topk_gcn_v2`), so data, splits, keep levels, model sizes and training
+   (batch 512, lr 0.005, max 300, min 80, patience 40, collapse retry 1) match the GATv2 v2 baseline (a test checks
+   this). Model-level differences: no heads, `edge_dropout` is DropEdge, signed-normalized `edge_weight` + self-loops.
+   30 runs.
+
+```bash
+# smoke runs in their own folders (a finished smoke run in the real output dir would make the full run skip it)
+python topk/run_sweep.py --config configs/topk_gat_fc180.yaml --keep 1.0 0.2 --max-subjects 2000 --max-epochs 3 --no-summary \
+  --set paths.output_dir=/scratch/bng/cartbind/data/RL_outputs/smoke_fc180
+python topk/run_sweep.py --config configs/topk_gcn_v2.yaml --keep 1.0 --seeds 0 --max-subjects 2000 --max-epochs 3 --no-summary \
+  --set paths.output_dir=/scratch/bng/cartbind/data/RL_outputs/smoke_gcn
+# full runs
+python topk/run_sweep.py --config configs/topk_gat_fc180.yaml   # 6 runs
+python topk/run_sweep.py --config configs/topk_gcn_v2.yaml      # 30 runs
+```

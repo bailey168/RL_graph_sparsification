@@ -113,3 +113,17 @@ def test_make_pruner_switch():
     assert isinstance(make_pruner({'type': 'none'}, 100), optuna.pruners.NopPruner)
     assert isinstance(make_pruner(None, 100), optuna.pruners.NopPruner)
     assert load_optuna_cfg()['optuna']['pruner']['enabled'] is False                # off by default
+
+
+def test_gcn_v2_config_matches_gat_v2():
+    """configs/topk_gcn_v2.yaml = the GATv2 v2 top-K setup with only the model type (and output dir) changed."""
+    gcn = load_config(os.path.join(ROOT, 'configs', 'topk_gcn_v2.yaml'))
+    gat = load_config(os.path.join(ROOT, 'configs', 'topk_gat.yaml'))
+    assert gcn['model']['type'] == 'gcn' and gat['model']['type'] == 'gatv2'
+    assert {k: v for k, v in gcn['model'].items() if k != 'type'} == {k: v for k, v in gat['model'].items() if k != 'type'}
+    for section in ('training', 'sweep', 'graph', 'demographics', 'split', 'tests', 'fc_types'):
+        assert gcn[section] == gat[section], section
+    assert {k: v for k, v in gcn['paths'].items() if k != 'output_dir'} == \
+           {k: v for k, v in gat['paths'].items() if k != 'output_dir'}
+    assert gcn['paths']['output_dir'] != gat['paths']['output_dir']
+    assert gcn['sweep']['fc'] == ['FC55'] and gcn['sweep']['seeds'] == [0, 1, 2, 3, 4]

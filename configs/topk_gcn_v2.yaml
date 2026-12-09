@@ -1,0 +1,15 @@
+# Fixed-architecture top-K sweep with the GCN, under exactly the GATv2 v2 setup (topk/run_sweep.py --config
+# configs/topk_gcn_v2.yaml): GCN vs GATv2 on the same subjects (FC55, GF), per-seed splits (seeds 0-4), keep levels,
+# masks, model sizes and training (batch 512, lr 0.005, max 300 epochs, min 80, patience 40, collapse retry 1).
+# Inherits everything from topk_gat.yaml; only the model type and the output dir change. Model differences:
+#   - model.heads is unused by the GCN
+#   - model.edge_dropout (0.3) is DropEdge on the normalized edge weights, not GATv2's attention dropout
+#   - graphs carry signed-normalized edge_weight with self-loops (graph.self_loop_weight 1.0) instead of edge_attr
+# Comparison: /scratch/bng/cartbind/data/RL_outputs/topk_gat_v2 (code_outputs/topk_gat_v2).
+base: topk_gat.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/topk_gcn_v2
+
+model:
+  type: gcn
