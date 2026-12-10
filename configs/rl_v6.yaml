@@ -1,0 +1,49 @@
+# RL v6 (2026-12-10): GCN everywhere + predictor/agent refinement rounds (user decisions, see PLAN.md).
+#  - Reward predictor and final GNN: the residual GCN of the top-K sweep topk_gcn_v3_res (3 layers, z-scored edges,
+#    signed-normalised weights, DropEdge 0.3, collapse retry off), so RL compares with topk_gcn_v3_res on the same split
+#    (its seed-0 runs use split seed 0 = the RL split).
+#  - Policy trunk: dense residual GCN (rl.policy.trunk: gcn) on the z-scored FC; edge features [z] only.
+#  - Median greedy STOP. λ chains 0.04 / 0.06 / 0.08 with refinement rounds 0-2 (rl/refine_predictor.py, then
+#    train_agent.py / final_gnn.py with rl.variant=r{r}), round-0-only λ 0.05 / 0.07 / 0.10. See jobs/batch_2026-12-10.sh.
+base: rl.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v6
+  topk_results:
+    fixed: /scratch/bng/cartbind/data/RL_outputs/topk_gcn_v3_res/results.csv
+    optuna: null
+
+model:
+  type: gcn
+  residual: true
+  heads: 4                # unused by the GCN
+  embedding_dim: 64
+  hidden_channels: 64
+  gnn_num_layers: 3
+  classifier_hidden_dims: [32, 16]
+  node_dropout: 0.3
+  edge_dropout: 0.3       # DropEdge on the normalised edge weights
+  classifier_dropout: 0.3
+  pooling: attention
+  include_demo: true
+  demo_embed_dim: 8
+
+training:
+  collapse_retry:
+    max_retries: 0        # as topk_gcn_v3_res (the residual GCN leaves the demographics plateau)
+
+rl:
+  greedy_stop: median
+  policy:
+    trunk: gcn
+    edge_features: [z]
+    embedding_dim: 16
+    hidden_channels: 32
+    gnn_num_layers: 2
+  refine:                 # rl/refine_predictor.py: fine-tuning the previous round's predictor (merged over training:)
+    training:
+      lr: 0.001
+      warmup_epochs: 0
+      max_epochs: 100
+      early_stop_patience: 20
+      early_stop_min_epochs: 0

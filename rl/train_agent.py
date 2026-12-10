@@ -47,8 +47,8 @@ from rl.env import PruningEnv
 from rl.policy import ActorCritic
 from rl.ppo import collect_rollout, greedy_metrics, ppo_update, run_greedy
 from rl.predictor import clear_stage
-from rl.setup import (agent_variant, base_parser, fixed_stop_step, get_device, greedy_stop_rule, load_cli_config,
-                      load_rl_data, run_tag, sparsity_lambda, stage_dir)
+from rl.setup import (agent_variant, base_parser, fixed_stop_step, get_device, greedy_stop_rule, init_agent_dir,
+                      load_cli_config, load_rl_data, predictor_dir, run_tag, sparsity_lambda, stage_dir)
 from rl.study import load_trained_gnn
 from rl.timing import TIMING_FILE, StageTimer
 from topk.run_sweep import append_row, free_memory, write_json
@@ -62,7 +62,8 @@ def build_policy(cfg, data, device, rl_cfg=None):
     edge_pre = data.preprocessors.get('edge')
     edge_scaler = (edge_pre.mean_, edge_pre.scale_) if edge_pre is not None else None
     return ActorCritic(rl_cfg['policy'], data.num_nodes, data.demo_dim, data.edge_list, rl_cfg['n_steps'],
-                       edge_scaler=edge_scaler, fixed_stop_step=fixed_stop_step(rl_cfg)).to(device)
+                       edge_scaler=edge_scaler, fixed_stop_step=fixed_stop_step(rl_cfg),
+                       self_loop_weight=data.self_loop_weight).to(device)
 
 
 def saved_rl_cfg(cfg, agent_dir):
@@ -99,9 +100,10 @@ def stop_warmup_iters(cfg):
 
 
 def load_frozen_predictor(cfg, fc_type, test, data, device):
-    pred_dir = stage_dir(cfg, fc_type, test, 'predictor')
+    """The reward predictor of this run (rl/setup.py:predictor_dir: shared, or a refinement round's), frozen."""
+    pred_dir = predictor_dir(cfg, fc_type, test)
     if not os.path.exists(os.path.join(pred_dir, 'metrics.json')):
-        raise FileNotFoundError(f"Run rl/predictor.py first (no {pred_dir}/metrics.json)")
+        raise FileNotFoundError(f"Run rl/predictor.py (or rl/refine_predictor.py) first (no {pred_dir}/metrics.json)")
     return load_trained_gnn(pred_dir, data.num_nodes, data.demo_dim, device)
 
 
@@ -186,6 +188,13 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     last_path, best_path = os.path.join(agent_dir, 'last.pt'), os.path.join(agent_dir, 'best.pt')
 
     state = {'iteration': 0, 'best_val_objective': float('inf'), 'best_iteration': 0, 'evals_since_best': 0}
+    init_dir = init_agent_dir(cfg, fc_type, test)
+    if init_dir is not None and not os.path.exists(last_path):   # refinement: warm start (actor + critic) once
+        init_path = os.path.join(init_dir, 'best.pt')
+        if not os.path.exists(os.path.join(init_dir, 'metrics.json')):
+            raise FileNotFoundError(f"rl.init_agent_variant: no finished agent in {init_dir}")
+        policy.load_state_dict(torch.load(init_path, map_location=device))
+        print(f"  Warm start from {init_path}")
     if os.path.exists(last_path):
         ckpt = torch.load(last_path, map_location=device, weights_only=False)
         policy.load_state_dict(ckpt['policy'])
@@ -269,6 +278,8 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
            'best_iteration': state['best_iteration'], 'iterations_run': state['iteration'],
            'ppo_batch': ppo_cfg['subjects_per_iter'], 'ppo_patience': ppo_cfg['patience'], 'ppo_seed': train_seed,
            'stop_warmup_iters': warmup, 'edge_features': '+'.join(policy.edge_features),
+           'policy_trunk': policy.trunk_type, 'predictor_variant': cfg['rl'].get('predictor_variant') or '',
+           'init_agent_variant': cfg['rl'].get('init_agent_variant') or '',
            'episodes': state['iteration'] * ppo_cfg['subjects_per_iter'],
            'n_agent': len(agent_set), 'minutes': (time.time() - start) / 60,
            **metrics, **timer.flat()}

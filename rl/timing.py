@@ -44,6 +44,9 @@ class StageTimer:
         self.sessions = prev.get('sessions', 0) + 1
         self.started_at = prev.get('started_at') or _now()
         self.finished_at = None
+        self.peak_gpu_gb = prev.get('peak_gpu_gb')   # max over sessions of torch.cuda.max_memory_reserved (GB)
+        if self.cuda:
+            torch.cuda.reset_peak_memory_stats()
         self.save()
 
     def sync(self):
@@ -72,11 +75,16 @@ class StageTimer:
 
     def finish(self):
         self.finished_at = _now()
+        if self.cuda:   # peak GPU memory of this stage (2026-12-10: tells whether parallel batch lanes fit the GPU)
+            peak = torch.cuda.max_memory_reserved() / 1e9   # reserved >= allocated: what the process holds
+            self.peak_gpu_gb = max(peak, self.peak_gpu_gb or 0.0)
+            print(f"  Peak GPU memory: {peak:.2f} GB reserved ({torch.cuda.max_memory_allocated() / 1e9:.2f} GB "
+                  f"allocated)")
         self.save()
 
     def to_dict(self):
         return {'sections': self.sections, 'total_minutes': self.total_minutes, 'sessions': self.sessions,
-                'started_at': self.started_at, 'finished_at': self.finished_at}
+                'started_at': self.started_at, 'finished_at': self.finished_at, 'peak_gpu_gb': self.peak_gpu_gb}
 
     def save(self):
         tmp = self.path + '.tmp'

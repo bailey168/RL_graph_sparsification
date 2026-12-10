@@ -107,7 +107,7 @@ def run_final(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
     keep = {name: masks[name].sum(1).float() / data.num_edges for name in SPLITS}
     row = {'fc': fc_type, 'test': test, 'stage': 'final', 'sparsity_lambda': sparsity_lambda(cfg),
            'variant': run_variant(cfg), 'agent_variant': agent_variant(cfg), 'greedy_stop': greedy_stop_rule(cfg['rl']),
-           'fixed_keep': policy_fixed_keep,
+           'fixed_keep': policy_fixed_keep, 'predictor_variant': cfg['rl'].get('predictor_variant') or '',
            'n_train': len(sets['train']), 'n_val': len(sets['val']), 'n_test': len(sets['test']),
            **{f'{name}_keep_frac_mean': keep[name].mean().item() for name in SPLITS},
            **{f'{name}_keep_frac_sd': keep[name].std().item() for name in SPLITS},

@@ -33,6 +33,7 @@ class RLData:
     num_nodes: int
     preprocessors: dict      # 'demo', 'y', 'edge' (fit on train)
     halves: dict             # 'train_pred' / 'train_agent' -> positions within the train split
+    self_loop_weight: float = 1.0   # graph.self_loop_weight: GCN predictor / policy self-loops (unused by GATv2)
 
     @property
     def num_edges(self):
@@ -59,8 +60,8 @@ def load_cli_config(args):
     cfg = load_config(args.config, args.set)
     if cfg['graph']['edge_value'] != 'standardized':
         raise ValueError("The RL stage expects graph.edge_value: standardized")
-    if cfg['model'].get('type') != 'gatv2':
-        raise ValueError("The RL stage uses the GATv2 predictor (model.type: gatv2)")
+    if cfg['model'].get('type') not in ('gatv2', 'gcn'):
+        raise ValueError("The RL predictor / final GNN must be model.type gatv2 or gcn")
     if graph_edge_features(cfg) != ['z']:
         raise NotImplementedError("graph.edge_features other than [z] are top-K only for now: the RL predictor and "
                                   "final GNN use the z-scored edge value (the policy has rl.policy.edge_features)")
@@ -99,6 +100,36 @@ def agent_variant(cfg):
     if str(value) == 'main':
         return None
     return run_variant({'rl': {'variant': value}})
+
+
+def named_variant(value, key):
+    """A variant reference from the config: None / '' / 'main' -> None (the main run lam{λ}/), else a valid variant."""
+    if value in (None, '') or str(value) == 'main':
+        return None
+    value = str(value)
+    if not VARIANT_RE.match(value):
+        raise ValueError(f"rl.{key} must be letters, digits and '-' (got {value!r})")
+    return value
+
+
+def predictor_dir(cfg, fc_type, test):
+    """The reward predictor a run uses: the shared {FC}/{TEST}/predictor/, or with rl.predictor_variant = v (2026-12-10,
+    refinement rounds) the fine-tuned one in lam{λ}_{v}/predictor/."""
+    variant = cfg['rl'].get('predictor_variant')
+    if variant in (None, ''):
+        return stage_dir(cfg, fc_type, test, 'predictor')
+    return os.path.join(stage_dir(cfg, fc_type, test), run_tag(sparsity_lambda(cfg), named_variant(variant,
+                                                                                                    'predictor_variant')),
+                        'predictor')
+
+
+def init_agent_dir(cfg, fc_type, test):
+    """rl.init_agent_variant (2026-12-10): the agent run a new agent warm-starts from (its best.pt), at the same λ;
+    'main' = lam{λ}/agent. None (default) = a fresh policy."""
+    value = cfg['rl'].get('init_agent_variant')
+    if value in (None, ''):
+        return None
+    return stage_dir(cfg, fc_type, test, 'agent', sparsity_lambda(cfg), named_variant(value, 'init_agent_variant'))
 
 
 def greedy_stop_rule(rl_cfg):
@@ -210,7 +241,8 @@ def load_rl_data(cfg, test, fc_type, device, max_subjects=None, save=True):
     print(f"[{fc_type}|{test}] " + ", ".join(f"{name}: {len(sets[name])}" for name in RL_SPLITS))
     return RLData(sets=sets, edge_list=torch.as_tensor(arrays['edge_list'], dtype=torch.long, device=device),
                   node_names=arrays['node_names'], num_nodes=cfg['fc_types'][fc_type]['num_nodes'],
-                  preprocessors=preprocessors, halves=halves)
+                  preprocessors=preprocessors, halves=halves,
+                  self_loop_weight=float(cfg['graph'].get('self_loop_weight', 1.0)))
 
 
 def get_device():

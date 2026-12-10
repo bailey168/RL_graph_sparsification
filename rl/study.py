@@ -1,4 +1,4 @@
-"""Training the GATv2 on masked graphs, shared by the reward predictor and the final GNN.
+"""Training the GNN (GATv2, or the GCN since RL v6) on masked graphs, shared by the reward predictor and the final GNN.
 
 rl.gnn_tuning picks the mode: 'fixed' (default) trains one model with cfg['model'] / cfg['training']; 'optuna' runs
 one Optuna study.
@@ -17,7 +17,8 @@ import yaml
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 from common.config import snapshot
-from common.models import build_model
+from common.graphs import dense_gcn_adj
+from common.models import GCNNet, build_model, graph_format
 from common.train import fit, fit_with_retry
 from common.tuning import (config_from_params, count_states, flatten_values, is_new_best, make_study,
                            progress_callback, pruning_callback, remaining_trials, save_study_outputs, suggest_config)
@@ -26,13 +27,17 @@ from rl.masking import MaskedLoader, masked_batch
 from topk.run_optuna import read_best_trial, write_best_artifacts
 
 
-def make_masked_loaders(sets, masks, data, batch_size, seed, n_steps):
-    """Train (shuffled), val and test MaskedLoaders. Seeds everything, so call it right before building the model."""
+def make_masked_loaders(sets, masks, data, batch_size, seed, n_steps, fmt='edge_attr', random_rows=None):
+    """Train (shuffled), val and test MaskedLoaders. Seeds everything, so call it right before building the model.
+    fmt: the model's graph format (common.models.graph_format: 'edge_attr' GATv2, 'gcn_norm' GCN). random_rows:
+    optional {split: (n,) bool} rows redrawn with random masks every batch (refinement; see MaskedLoader)."""
     generator = set_deterministic_training(seed)
     mask_generator = torch.Generator().manual_seed(seed + 1)
+    random_rows = random_rows or {}
     return {name: MaskedLoader(sets[name], data.edge_list, data.num_nodes, batch_size, shuffle=name == 'train',
                                generator=generator if name == 'train' else None, masks=masks[name],
-                               n_steps=n_steps, mask_generator=mask_generator)
+                               n_steps=n_steps, mask_generator=mask_generator, random_rows=random_rows.get(name),
+                               graph_format=fmt, self_loop_weight=data.self_loop_weight)
             for name in ('train', 'val', 'test')}
 
 
@@ -50,7 +55,8 @@ def run_masked_study(cfg, study_dir, label, data, sets, masks, device, n_trials)
     os.makedirs(study_dir, exist_ok=True)
 
     def train_trial(trial_cfg, epoch_callback=None):
-        loaders = make_masked_loaders(sets, masks, data, trial_cfg['training']['batch_size'], seed, n_steps)
+        loaders = make_masked_loaders(sets, masks, data, trial_cfg['training']['batch_size'], seed, n_steps,
+                                      graph_format(trial_cfg['model']))
         model = build_model(trial_cfg['model'], data.num_nodes, data.demo_dim)
         return model, fit(model, loaders, trial_cfg['training'], device, y_pre, epoch_callback=epoch_callback)
 
@@ -122,7 +128,7 @@ def run_fixed_training(cfg, out_dir, label, data, sets, masks, device):
 
     def build(attempt_seed):   # a retry changes initialisation, shuffling and mask draws, not the subjects or masks
         loaders = make_masked_loaders(sets, masks, data, cfg['training']['batch_size'], attempt_seed,
-                                      cfg['rl']['n_steps'])
+                                      cfg['rl']['n_steps'], graph_format(cfg['model']))
         return build_model(cfg['model'], data.num_nodes, data.demo_dim), loaders
 
     # masks['train'] None = random masks (the predictor); else the agent's masks, which may remove every edge
@@ -150,9 +156,18 @@ def train_stage_gnn(cfg, out_dir, label, data, sets, masks, device, n_trials):
 
 @torch.no_grad()   # not inference_mode: the env updates these predictions in place
 def predict_masked(model, subjects, mask, data, batch_size=4096):
-    """Scaled predictions (n,) of `model` for SubjectTensors `subjects` with (n, E) bool masks."""
+    """Scaled predictions (n,) of `model` for SubjectTensors `subjects` with (n, E) bool masks. A GCNNet runs the dense
+    path (graphs.dense_gcn_adj + forward_dense: the same function as its sparse forward in eval mode, and much faster
+    for the many reward calls of PPO)."""
     model.eval()
     outs = []
+    if isinstance(model, GCNNet):
+        for start in range(0, len(subjects), batch_size):
+            sl = slice(start, start + batch_size)
+            adj = dense_gcn_adj(subjects.edge_vals[sl], data.edge_list, data.num_nodes, data.self_loop_weight,
+                                mask=mask[sl].to(subjects.y.device))
+            outs.append(model.forward_dense(adj, subjects.demo[sl]).view(-1))
+        return torch.cat(outs)
     for start in range(0, len(subjects), batch_size):
         sl = slice(start, start + batch_size)
         batch = masked_batch(subjects.edge_vals[sl], mask[sl].to(subjects.y.device), data.edge_list, data.num_nodes,

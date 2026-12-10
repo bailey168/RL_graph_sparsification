@@ -24,6 +24,12 @@ e.g. lam0.04_bs1024 for the PPO batch-size ablation); {run}/agent/ and, once tra
   timing.csv                           minutes per FC × test × run × stage × component (from each stage's timing.json),
                                        a 'total' row per stage and a pipeline/total row (the whole run's compute time;
                                        the shared predictor is counted in every run's pipeline total)
+  refine_{FC}_{TEST}.csv               (RL v6, 2026-12-10) one row per λ × refinement round (round 0 = lam{λ}, round r =
+                                       lam{λ}_r{r}): the round's predictor (R² on agent / random / top-K / full graphs,
+                                       before and after fine-tuning), the agent (greedy val keep, objective and R² under its
+                                       own predictor; objective under the shared round-0 predictor from greedy_rules_*,
+                                       written by rl/diagnose_removal.py), the val Jaccard of its stopped masks vs the
+                                       previous round, and the final GNN's val / test R²
 rl/diagnose_removal.py adds removal_quality_* / removal_objective_* / greedy_rules_* / fixed_keep_* /
 feature_importance_* files to the same folder. Fixed-keep runs (rl.fixed_keep) and median-rule runs (rl.greedy_stop) are
 ordinary runs here (their variant tag, e.g. lam0_keep80, lam0.06_median); agent_runs_* has fixed_keep / greedy_stop.
@@ -35,6 +41,7 @@ Example:
 import argparse
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -96,6 +103,7 @@ def run_label(lam, variant=None):
 def plot_vs_topk(cfg, fc_type, test, runs, out_path):
     """runs: one metrics row per run with a final GNN (rl_results rows of this FC × test)."""
     fig, ax = plt.subplots(figsize=(8, 5))
+    model_name = {'gcn': 'GCN', 'gatv2': 'GATv2'}.get(cfg['model'].get('type'), 'GNN')
     topk_path = topk_results_path(cfg)
     if topk_path and os.path.exists(topk_path):
         topk = pd.read_csv(topk_path)
@@ -106,7 +114,12 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
             sub = topk[topk['mask'] == mask].groupby('keep_frac')['test_r2'].agg(['mean', 'std']).reset_index()
             if len(sub):
                 ax.errorbar(sub['keep_frac'] * 100, sub['mean'], yerr=sub['std'].fillna(0.0), fmt=style, marker='o',
-                            color='grey', capsize=3, label=f'top-K {mask} + GATv2 (mean ± SD over seeds)')
+                            color='grey', capsize=3, label=f'top-K {mask} + {model_name} (mean ± SD over seeds)')
+        if 'split_seed' in topk:   # the same split as RL (split seed = rl.seed): the matched single-seed reference
+            same = topk[(topk['mask'] == 'personal') & (topk['split_seed'] == cfg['rl']['seed'])].sort_values('keep_frac')
+            if len(same):
+                ax.plot(same['keep_frac'] * 100, same['test_r2'], 'x', color='black', ms=7,
+                        label=f'top-K personal + {model_name}, RL split (seed {cfg["rl"]["seed"]})')
     by_level = os.path.join(stage_dir(cfg, fc_type, test, 'predictor'), 'r2_by_level.csv')
     if os.path.exists(by_level):
         ref = pd.read_csv(by_level)
@@ -122,7 +135,7 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
             continue
         x, xerr = sub['test_keep_frac_mean'] * 100, sub['test_keep_frac_sd'] * 100
         ax.errorbar(x, sub['test_r2'], xerr=xerr, marker='*', ls=line, ms=12, color=color, capsize=4,
-                    label=f'{name} + final GATv2')
+                    label=f'{name} + final {model_name}')
         ax.errorbar(x, sub['predictor_test_r2'], xerr=xerr, marker='o', ls='--' if line == '-' else 'none', mfc='none',
                     color=color, capsize=4, alpha=0.7, label=f'{name} + frozen reward predictor')
         variants = sub['variant'] if 'variant' in sub else [None] * len(sub)
@@ -443,6 +456,86 @@ def write_timing(cfg, out_dir):
     return df
 
 
+REFINE_RE = re.compile(r'^r(\d+)$')   # refinement round variants: r1, r2, ...
+
+
+def read_metrics(path):
+    path = os.path.join(path, 'metrics.json')
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def mask_jaccard(a, b):
+    """Mean per-subject Jaccard of two (n, E) bool mask arrays (two empty masks count as identical)."""
+    inter = (a & b).sum(1)
+    union = (a | b).sum(1)
+    return float(np.where(union > 0, inter / np.maximum(union, 1), 1.0).mean())
+
+
+def refine_table(cfg, fc_type, test, out_dir):
+    """refine_{FC}_{TEST}.csv (see the module docstring); None if there are no refinement rounds."""
+    runs = agent_runs(cfg, fc_type, test)
+    rounds = {}
+    for lam, variant in runs:
+        m = REFINE_RE.match(variant or '')
+        if m:
+            rounds.setdefault(lam, {0: None})[int(m.group(1))] = variant
+    if not rounds:
+        return None
+    rules_path = os.path.join(out_dir, f'greedy_rules_{fc_type}_{test}.csv')
+    rules = pd.read_csv(rules_path) if os.path.exists(rules_path) else None
+    rows = []
+    for lam, by_round in sorted(rounds.items()):
+        prev_masks = None
+        for r in sorted(by_round):
+            variant = by_round[r]
+            tag = run_tag(lam, variant)
+            row = {'fc': fc_type, 'test': test, 'sparsity_lambda': lam, 'round': r, 'run': tag}
+            pred = read_metrics(os.path.join(stage_dir(cfg, fc_type, test), tag, 'predictor')) if r else None
+            if pred:
+                for split in ('val', 'test'):
+                    for kind in ('agent', 'random', 'topk', 'full'):
+                        for when in ('before', 'after'):
+                            key = f'{split}_{kind}_r2_{when}'
+                            row[f'predictor_{key}'] = pred.get(key)
+                row['predictor_epochs_run'] = pred.get('epochs_run')
+            agent = read_metrics(stage_dir(cfg, fc_type, test, 'agent', lam, variant))
+            if agent:
+                for key in ('val_keep_frac_mean', 'val_keep_frac_sd', 'val_keep0_frac', 'val_keep_all_frac',
+                            'val_objective', 'val_mse_full', 'val_r2', 'val_r2_full', 'test_r2', 'best_iteration',
+                            'iterations_run'):
+                    row[f'agent_{key}'] = agent.get(key)
+                if agent.get('val_objective') is not None and agent.get('val_mse_full') is not None:
+                    row['agent_val_gain_vs_keep_all'] = agent['val_objective'] - agent['val_mse_full']
+            if rules is not None:
+                g = rules[(rules['run'] == tag) & (rules['rule'] == 'median') & (rules['split'] == 'val')]
+                if len(g):
+                    row['round0_predictor_val_objective'] = float(g['objective'].iloc[0])
+                    row['round0_predictor_val_gain_vs_keep_all'] = float(g['gain_vs_keep_all'].iloc[0])
+                    row['round0_predictor_val_r2'] = float(g['r2'].iloc[0])
+            final_dir = stage_dir(cfg, fc_type, test, 'final', lam, variant)
+            final = read_metrics(final_dir)
+            if final:
+                row.update(final_val_r2=final.get('val_r2'), final_test_r2=final.get('test_r2'),
+                           final_test_keep_frac_mean=final.get('test_keep_frac_mean'))
+            masks_path = os.path.join(final_dir, 'stopped_masks_val.npy')
+            masks = np.load(masks_path) if os.path.exists(masks_path) else None
+            if masks is not None and prev_masks is not None and masks.shape == prev_masks.shape:
+                row['val_mask_jaccard_vs_previous_round'] = mask_jaccard(masks, prev_masks)
+            prev_masks = masks
+            rows.append(row)
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(out_dir, f'refine_{fc_type}_{test}.csv'), index=False)
+    cols = ['sparsity_lambda', 'round', 'predictor_val_agent_r2_after', 'agent_val_keep_frac_mean',
+            'agent_val_gain_vs_keep_all', 'round0_predictor_val_gain_vs_keep_all', 'val_mask_jaccard_vs_previous_round',
+            'final_val_r2', 'final_test_r2']
+    print(f"Refinement rounds ({fc_type} {test}):")
+    print(df[[c for c in cols if c in df]].round(4).to_string(index=False))
+    return df
+
+
 def summarize(cfg):
     output_dir = cfg['paths']['output_dir']
     out_dir = os.path.join(output_dir, 'summary')
@@ -460,6 +553,7 @@ def summarize(cfg):
                       f"{check['reward_predictor_test_r2_empty_graph']:.4f}): the agent runs on it are not meaningful")
             agent_table(cfg, fc_type, test, out_dir)
             agent_curves(cfg, fc_type, test, out_dir)
+            refine_table(cfg, fc_type, test, out_dir)
             runs = []
             for lam, variant in agent_runs(cfg, fc_type, test):
                 final_dir = stage_dir(cfg, fc_type, test, 'final', lam, variant)

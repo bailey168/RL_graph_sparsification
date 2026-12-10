@@ -5,7 +5,9 @@ Edge features (rl.policy.edge_features, 2026-12-06): 'z' = the per-edge z-scored
 feature in v1-v3), 'sign' = sign of the raw FC (±1), 'abs' = |raw FC| / train RMS of raw FC. Raw FC is recovered from z
 with the train-fitted edge scaler; (sign, abs) is an exact, non-redundant split of the raw value. No prior: nothing
 ties the removal logits to |FC| except what PPO learns.
-Each trunk (actor, critic) embeds node IDs and runs GATv2 layers over the kept edges (edge features as edge_attr).
+Each trunk (actor, critic) embeds node IDs and runs GATv2 layers over the kept edges (edge features as edge_attr), or
+(rl.policy.trunk: gcn, RL v6, 2026-12-10) residual GCN layers on the dense signed-normalised adjacency of the kept
+edges, with the z-scored FC as the edge weight (GCNTrunk; edge_features must be [z]).
 Demographics and t/n_steps are NOT node features: each trunk builds a per-subject context [projected demo, t/n_steps]
 that is used only at the heads (both are one global value per subject, so message passing adds nothing).
 
@@ -39,11 +41,13 @@ import torch.nn.functional as F
 from torch_geometric.nn import GATv2Conv
 from torch_geometric.nn.aggr import AttentionalAggregation
 
+from common.graphs import dense_gcn_adj
 from rl.masking import masked_batch
 
 NEG = -1e9   # logit for edges that cannot be removed (finite, so no NaN gradients)
 FORCE = 1e9  # |STOP logit| when STOP is forced (fixed keep): sigmoid gives exactly 0 or 1, logsigmoid exactly 0
 GREEDY_STOP_RULES = ('threshold', 'median')
+TRUNKS = ('gatv2', 'gcn')
 EDGE_FEATURES = ('z', 'sign', 'abs')
 
 
@@ -87,6 +91,46 @@ class Trunk(nn.Module):
         for conv, norm in zip(self.convs, self.norms):
             x = F.elu(norm(conv(x, g.edge_index, edge_attr=g.edge_attr)))
         return x.view(B, N, -1), self.pool(x, g.batch, dim_size=B), context
+
+
+class GCNTrunk(nn.Module):
+    """Dense residual GCN trunk (rl.policy.trunk: gcn), with the same interface as Trunk.
+
+    Node-ID embedding -> gnn_num_layers × [x = ELU(LayerNorm(Â·lin(x) + b + skip(x)))] -> attention-pooled graph, with Â
+    the signed symmetric-normalised adjacency of the kept edges (graphs.dense_gcn_adj, z-scored FC as the weight,
+    self-loops self_loop_weight), as in the GCN reward predictor. skip = identity, or a bias-free Linear when the
+    dimensions differ. Demographics and t go to the context only, as in Trunk.
+    """
+
+    def __init__(self, num_nodes, demo_dim, embedding_dim, demo_embed_dim, hidden_channels, gnn_num_layers,
+                 self_loop_weight=1.0):
+        super().__init__()
+        self.num_nodes = num_nodes
+        self.self_loop_weight = float(self_loop_weight)
+        self.node_embedding = nn.Embedding(num_nodes, embedding_dim)
+        nn.init.normal_(self.node_embedding.weight, std=0.1)
+        self.demo_projection = nn.Linear(demo_dim, demo_embed_dim)
+        dims = [embedding_dim] + [hidden_channels] * (gnn_num_layers - 1)
+        self.lins = nn.ModuleList([nn.Linear(d, hidden_channels) for d in dims])
+        self.skips = nn.ModuleList([nn.Identity() if d == hidden_channels else nn.Linear(d, hidden_channels, bias=False)
+                                    for d in dims])
+        self.norms = nn.ModuleList([nn.LayerNorm(hidden_channels) for _ in range(gnn_num_layers)])
+        self.gate = nn.Sequential(nn.Linear(hidden_channels, hidden_channels // 2), nn.ELU(),
+                                  nn.Linear(hidden_channels // 2, 1))
+        self.context_dim = demo_embed_dim + 1
+
+    def forward(self, edge_vals, mask, t_frac, demo, edge_list):
+        """edge_vals: (B, E, 1) (the z-scored FC). Returns node embeddings (B, N, H), graph embedding (B, H) and
+        context [demo, t_frac] (B, De + 1)."""
+        context = torch.cat([self.demo_projection(demo), t_frac.unsqueeze(1)], dim=1)
+        adj = dense_gcn_adj(edge_vals[..., 0], edge_list, self.num_nodes, self.self_loop_weight, mask=mask)
+        x = self.node_embedding.weight                                   # (N, emb), broadcast over the batch
+        for lin, skip, norm in zip(self.lins, self.skips, self.norms):
+            x = F.elu(norm(adj @ lin(x) + skip(x)))                     # (B, N, H)
+        if x.dim() == 2:   # no layers
+            x = x.expand(mask.shape[0], -1, -1)
+        gate = torch.softmax(self.gate(x), dim=1)                        # (B, N, 1)
+        return x, (gate * x).sum(dim=1), context
 
 
 def mlp(in_dim, hidden, out_dim=1, layers=2):
@@ -136,8 +180,10 @@ def sample_removal(logits, m, greedy=False, generator=None):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, policy_cfg, num_nodes, demo_dim, edge_list, n_steps, edge_scaler=None, fixed_stop_step=None):
+    def __init__(self, policy_cfg, num_nodes, demo_dim, edge_list, n_steps, edge_scaler=None, fixed_stop_step=None,
+                 self_loop_weight=1.0):
         """edge_scaler: (mean_, scale_) of the train-fitted per-edge scaler (needed for 'sign' and 'abs').
+        self_loop_weight: graph.self_loop_weight, for the GCN trunk.
         fixed_stop_step: None = the agent learns when to STOP; s in 1..n_steps-1 = every episode stops after exactly s
         removal steps (rl.fixed_keep)."""
         super().__init__()
@@ -148,6 +194,11 @@ class ActorCritic(nn.Module):
         self.fixed_stop_step = None if fixed_stop_step is None else int(fixed_stop_step)
         self.edge_features = policy_edge_features(c)
         n_feat = len(self.edge_features)
+        self.trunk_type = c.get('trunk') or 'gatv2'   # missing = gatv2 (v1-v5 agents)
+        if self.trunk_type not in TRUNKS:
+            raise ValueError(f"rl.policy.trunk must be one of {TRUNKS}, got {self.trunk_type!r}")
+        if self.trunk_type == 'gcn' and self.edge_features != ['z']:
+            raise ValueError("rl.policy.trunk: gcn uses the z-scored FC as the edge weight: edge_features must be [z]")
         self.register_buffer('edge_list', edge_list.clone(), persistent=False)
         if self.edge_features != ['z']:
             if edge_scaler is None:
@@ -157,8 +208,12 @@ class ActorCritic(nn.Module):
             self.register_buffer('edge_mean', mean, persistent=False)
             self.register_buffer('edge_scale', scale, persistent=False)
             self.register_buffer('fc_rms', (scale ** 2 + mean ** 2).mean().sqrt(), persistent=False)
-        trunk = lambda: Trunk(num_nodes, demo_dim, c['embedding_dim'], c['demo_embed_dim'], c['hidden_channels'],
-                              c['heads'], c['gnn_num_layers'], edge_dim=n_feat)
+        if self.trunk_type == 'gcn':
+            trunk = lambda: GCNTrunk(num_nodes, demo_dim, c['embedding_dim'], c['demo_embed_dim'], c['hidden_channels'],
+                                     c['gnn_num_layers'], self_loop_weight)
+        else:
+            trunk = lambda: Trunk(num_nodes, demo_dim, c['embedding_dim'], c['demo_embed_dim'], c['hidden_channels'],
+                                  c['heads'], c['gnn_num_layers'], edge_dim=n_feat)
         self.actor, self.critic = trunk(), trunk()
         H, ctx = c['hidden_channels'], self.actor.context_dim
         self.edge_head = mlp(2 * H + n_feat + ctx, c['mlp_hidden'], layers=3)

@@ -1,8 +1,9 @@
 """Edge masks and masked minibatches for the RL stage.
 
 Every subject's graph has the same E candidate edges (edge_list), so a sparsified graph is just a (E,) bool mask.
-masked_batch turns a (B, E) mask on the GPU into the batched `edge_attr` graph GATv2Net expects, with no Python loop
-over subjects, and MaskedLoader wraps it as a drop-in loader for common.train.fit.
+masked_batch turns a (B, E) mask on the GPU into a batched graph with no Python loop over subjects: the `edge_attr` format
+GATv2Net expects, or (2026-12-10, RL v6) the `gcn_norm` format GCNNet expects (signed-normalised edge_weight +
+self-loops). MaskedLoader wraps it as a drop-in loader for common.train.fit.
 """
 from dataclasses import dataclass
 
@@ -57,14 +58,24 @@ def topk_masks(scores, k):
     return mask
 
 
-def masked_batch(edge_vals, mask, edge_list, num_nodes, demographics, y=None, eid=None):
-    """Batched GATv2 graph (`edge_attr` format, as graphs.build_graphs(graph_format='edge_attr')) from masks.
+MASK_GRAPH_FORMATS = ('edge_attr', 'gcn_norm')
 
-    edge_vals: (B, E) signed edge values, or (B, E, F) edge features (the RL policy); mask: (B, E) bool kept edges;
-    edge_list: (E, 2) long node pairs; demographics: (B, D). Kept edges appear in both directions with their value as
-    a 1-d edge_attr (an F-d edge_attr for (B, E, F) input); no self-loops
-    (GATv2Conv adds them). Kept-edge counts may differ between rows. All tensors on one device.
+
+def masked_batch(edge_vals, mask, edge_list, num_nodes, demographics, y=None, eid=None, graph_format='edge_attr',
+                 self_loop_weight=1.0):
+    """Batched graph from masks, in the format graphs.build_graphs gives for the same kept edges.
+
+    edge_vals: (B, E) signed edge values, or (B, E, F) edge features (the RL policy, edge_attr only); mask: (B, E) bool
+    kept edges; edge_list: (E, 2) long node pairs; demographics: (B, D). Kept-edge counts may differ between rows. All
+    tensors on one device.
+    graph_format 'edge_attr' (GATv2): kept edges in both directions with their value as a 1-d edge_attr (F-d for
+    (B, E, F) input); no self-loops (GATv2Conv adds them).
+    graph_format 'gcn_norm' (GCN): kept edges in both directions plus a self-loop per node (if self_loop_weight > 0),
+    with `edge_weight` = the signed symmetric normalisation of graphs.signed_gcn_norm: deg_i = s + Σ_j |w_ij|,
+    ŵ_ij = w_ij / sqrt(deg_i·deg_j), self-loop s / deg_i.
     """
+    if graph_format not in MASK_GRAPH_FORMATS:
+        raise ValueError(f"Unknown graph_format '{graph_format}' (expected one of {MASK_GRAPH_FORMATS})")
     B = mask.shape[0]
     device = mask.device
     b, e = mask.nonzero(as_tuple=True)
@@ -72,16 +83,27 @@ def masked_batch(edge_vals, mask, edge_list, num_nodes, demographics, y=None, ei
     src, dst = edge_list[e, 0] + offsets, edge_list[e, 1] + offsets
     w = edge_vals[b, e]
     graph_ids = torch.arange(B, device=device)
-    return TensorBatch(
-        x=torch.arange(num_nodes, device=device).repeat(B),
-        edge_index=torch.stack([torch.cat([src, dst]), torch.cat([dst, src])]),
-        edge_attr=torch.cat([w, w]) if w.dim() == 2 else torch.cat([w, w]).unsqueeze(-1),
-        batch=graph_ids.repeat_interleave(num_nodes),
-        demographics=demographics,
-        y=y,
-        eid=eid,
-        num_graphs=B,
-    )
+    fields = dict(x=torch.arange(num_nodes, device=device).repeat(B), batch=graph_ids.repeat_interleave(num_nodes),
+                  demographics=demographics, y=y, eid=eid, num_graphs=B)
+    if graph_format == 'edge_attr':
+        return TensorBatch(edge_index=torch.stack([torch.cat([src, dst]), torch.cat([dst, src])]),
+                           edge_attr=torch.cat([w, w]) if w.dim() == 2 else torch.cat([w, w]).unsqueeze(-1), **fields)
+    if w.dim() != 1:
+        raise ValueError("The gcn_norm format takes one value per edge (edge_vals (B, E))")
+    n_total = B * num_nodes
+    w64, abs_w = w.double(), w.abs().double()
+    deg = torch.full((n_total,), float(self_loop_weight), dtype=torch.float64, device=device)
+    deg = deg.index_add(0, src, abs_w).index_add(0, dst, abs_w)
+    deg_inv_sqrt = torch.where(deg > 0, deg.clamp_min(1e-300).rsqrt(), torch.zeros_like(deg))
+    src_all, dst_all, w_all = [src, dst], [dst, src], [w64, w64]
+    if self_loop_weight > 0:
+        nodes = torch.arange(n_total, device=device)
+        src_all.append(nodes)
+        dst_all.append(nodes)
+        w_all.append(torch.full((n_total,), float(self_loop_weight), dtype=torch.float64, device=device))
+    src_all, dst_all, w_all = torch.cat(src_all), torch.cat(dst_all), torch.cat(w_all)
+    edge_weight = (deg_inv_sqrt[src_all] * w_all * deg_inv_sqrt[dst_all]).float()
+    return TensorBatch(edge_index=torch.stack([src_all, dst_all]), edge_weight=edge_weight, **fields)
 
 
 @dataclass
@@ -111,10 +133,13 @@ class MaskedLoader:
 
     masks: fixed (n, E) bool masks (any device), or None to draw a fresh random mask per subject per batch
     (random_masks: mask augmentation). `generator` shuffles; `mask_generator` draws the random masks.
+    random_rows (2026-12-10, refinement): optional (n,) bool with fixed masks: those rows get a fresh random mask every
+    batch, the others keep their fixed mask (half agent masks, half mask augmentation).
+    graph_format / self_loop_weight: see masked_batch ('edge_attr' for GATv2, 'gcn_norm' for the GCN).
     """
 
     def __init__(self, data, edge_list, num_nodes, batch_size, shuffle=False, generator=None, masks=None,
-                 n_steps=20, mask_generator=None):
+                 n_steps=20, mask_generator=None, random_rows=None, graph_format='edge_attr', self_loop_weight=1.0):
         self.dataset = data
         self.edge_list = edge_list
         self.num_nodes = num_nodes
@@ -125,6 +150,11 @@ class MaskedLoader:
         self.n_steps = n_steps
         self.mask_generator = mask_generator
         self.num_edges = edge_list.shape[0]
+        if random_rows is not None and masks is None:
+            raise ValueError("random_rows needs fixed masks for the other rows")
+        self.random_rows = None if random_rows is None else random_rows.to(data.y.device)
+        self.graph_format = graph_format
+        self.self_loop_weight = self_loop_weight
 
     def __len__(self):
         return (len(self.dataset) + self.batch_size - 1) // self.batch_size
@@ -139,6 +169,12 @@ class MaskedLoader:
                 mask = random_masks(len(idx), self.num_edges, self.n_steps, self.mask_generator).to(device)
             else:
                 mask = self.masks[idx]
+                if self.random_rows is not None:
+                    redraw = self.random_rows[idx]
+                    if redraw.any():
+                        mask = mask.clone()
+                        mask[redraw] = random_masks(int(redraw.sum()), self.num_edges, self.n_steps,
+                                                    self.mask_generator).to(device)
             d = self.dataset
             yield masked_batch(d.edge_vals[idx], mask, self.edge_list, self.num_nodes, d.demo[idx], d.y[idx],
-                               d.eid[idx])
+                               d.eid[idx], self.graph_format, self.self_loop_weight)
