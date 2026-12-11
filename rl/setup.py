@@ -119,12 +119,22 @@ def named_variant(value, key):
     return value
 
 
+def shared_predictor_dir(cfg, fc_type, test):
+    """The shared reward predictor {output_dir}/{FC}/{TEST}/predictor/. With paths.predictor_output_dir set
+    (2026-12-11), that output dir's predictor instead: a run directory that reuses another run's finished predictor
+    (same split, halves and seed) without training its own, e.g. the PPO tuning runs on rl_ppo_v6's."""
+    root = cfg['paths'].get('predictor_output_dir')
+    if root in (None, ''):
+        return stage_dir(cfg, fc_type, test, 'predictor')
+    return os.path.join(root, fc_type, test, 'predictor')
+
+
 def predictor_dir(cfg, fc_type, test):
-    """The reward predictor a run uses: the shared {FC}/{TEST}/predictor/, or with rl.predictor_variant = v (2026-12-10,
-    refinement rounds) the fine-tuned one in lam{λ}_{v}/predictor/."""
+    """The reward predictor a run uses: the shared one (shared_predictor_dir), or with rl.predictor_variant = v
+    (2026-12-10, refinement rounds) the fine-tuned one in lam{λ}_{v}/predictor/."""
     variant = cfg['rl'].get('predictor_variant')
     if variant in (None, ''):
-        return stage_dir(cfg, fc_type, test, 'predictor')
+        return shared_predictor_dir(cfg, fc_type, test)
     return os.path.join(stage_dir(cfg, fc_type, test), run_tag(sparsity_lambda(cfg), named_variant(variant,
                                                                                                     'predictor_variant')),
                         'predictor')

@@ -1,0 +1,47 @@
+# RL PPO tuning, study 1 (2026-12-11, user decisions, see PLAN.md): Optuna on the PPO hyperparameters of the v6 edge
+# agent (residual GCN predictor, GCN policy trunk, z only; architecture fixed), free STOP (median rule) at λ 0.06.
+#  - Reuses rl_ppo_v6's shared GCN predictor (paths.predictor_output_dir): same split, halves and predictor.
+#  - Trials: rl/tune_agent.py, 2 PPO seeds per trial stepped in lockstep in one process; 2 workers (lanes) on 1 GPU.
+#  - Confirmation: the top 3 trials and the defaults, PPO seeds 2-4, as normal runs in this output dir
+#    (lam0.06_t{n}-s{k}, lam0.06_default-s{k}); final GNNs for the selected config and the defaults.
+#  - jobs/batch_2026-12-13.sh
+base: rl_v6.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v6_tune
+  predictor_output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v6   # its {FC}/{TEST}/predictor, not retrained
+
+rl:
+  sparsity_lambda: 0.06
+  ppo:
+    iterations: 500       # budget per agent (v6: 1000, never reached)
+    patience: 30          # evaluations without improvement (v6: 10 stopped agents that were still improving, e.g.
+                          # keep40-s1 improved to iteration 510)
+    target_kl: null       # off: at 0.03 it never fired in v6 (approx KL ≈ 0.007); clip ε is the only step limit
+  tune:
+    study: ppo
+    n_trials: 40          # finished trials (complete + pruned); trials that crash or run out of memory don't count
+    ppo_seeds: [0, 1]     # every trial trains both; same seeds in every trial (common random numbers)
+    seed: 0               # TPE sampler seed
+    direction: minimize   # mean over ppo_seeds of the best non-warmup val objective MSE − λ·(1 − keep)
+    sampler:
+      multivariate: true
+      group: false        # no conditional params
+      n_startup_trials: 10
+      constant_liar: true # parallel workers don't sample the same region at once
+    pruner:               # steps = PPO iterations; value = the seeds' mean best-so-far val objective
+      enabled: true
+      type: median
+      n_startup_trials: 10
+      n_warmup_steps: 150
+    heartbeat:            # a dead worker's RUNNING trial is marked FAIL after grace_period and re-queued (same params)
+      interval: 60
+      grace_period: 600
+      max_retry: 1        # also: re-queues after a CUDA OOM
+    enqueue_defaults: true   # trial 0 = the current values of the searched keys (control under the same budget)
+    search_space:         # Optuna param names = last key component
+      rl.ppo.clip:         {type: float, low: 0.1, high: 0.3}
+      rl.ppo.gae_lambda:   {type: float, low: 0.8, high: 1.0}
+      rl.ppo.lr:           {type: float, low: 1.0e-4, high: 3.0e-3, log: true}
+      rl.ppo.entropy_coef: {type: float, low: 1.0e-4, high: 3.0e-2, log: true}
+      rl.ppo.gamma:        {type: float, low: 0.8, high: 0.99}   # never 1: the removal order then gets no gradient

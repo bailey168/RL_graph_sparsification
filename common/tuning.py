@@ -17,6 +17,7 @@ value <= cfg[key]) or `below:` (strict, value < cfg[key]). Specs are sampled in 
 so these must come after the key they refer to.
 """
 import copy
+import inspect
 import json
 import os
 import warnings
@@ -140,20 +141,67 @@ def make_pruner(pruner_cfg, max_resource):
     if kind == 'median':
         return optuna.pruners.MedianPruner(n_startup_trials=pruner_cfg.get('n_startup_trials', 5),
                                            n_warmup_steps=pruner_cfg.get('n_warmup_steps', 10))
+    if kind == 'threshold':   # prune once a reported value exceeds `upper` (smoke runs / tests: force a prune)
+        return optuna.pruners.ThresholdPruner(upper=float(pruner_cfg['upper']),
+                                              n_warmup_steps=pruner_cfg.get('n_warmup_steps', 0))
     raise ValueError(f"Unknown pruner type '{kind}'")
 
 
-def make_study(db_path, study_name, optuna_cfg, max_resource):
-    """Create or resume a study stored in its own SQLite file."""
+def serialize_sqlite(engine):
+    """Every transaction on this SQLite engine starts with BEGIN IMMEDIATE (the SQLAlchemy recipe for SQLite
+    serializable transactions), so a read-then-write is atomic across processes. Without it, two workers can both
+    claim the same queued (WAITING) trial and run it into the same folder (seen in tests/test_rl_tune.py)."""
+    from sqlalchemy import event
+
+    @event.listens_for(engine, 'connect')
+    def _connect(dbapi_connection, connection_record):
+        dbapi_connection.isolation_level = None   # no implicit BEGIN from pysqlite; the 'begin' event emits ours
+
+    @event.listens_for(engine, 'begin')
+    def _begin(connection):
+        connection.exec_driver_sql('BEGIN IMMEDIATE')
+
+    engine.dispose()   # connections opened before the listeners (table setup) are dropped
+
+
+def make_storage(db_path, heartbeat=None):
+    """SQLite storage URL, or with `heartbeat` ({interval, grace_period, max_retry}, seconds) an RDBStorage for several
+    workers on one study (2026-12-11): serialized transactions (serialize_sqlite), and heartbeats, so a RUNNING trial
+    whose worker died (no heartbeat for grace_period) is marked FAIL and re-queued with the same params up to
+    max_retry times."""
+    url = f'sqlite:///{os.path.abspath(db_path)}'
+    if not heartbeat:
+        return url
+    storages = optuna.storages
+    # Optuna >= 4.9 renamed the retry callback and its argument; use whichever this version has
+    retry_cls = getattr(storages, 'RetryHeartbeatStaleTrialCallback', None) or storages.RetryFailedTrialCallback
+    callback_arg = ('heartbeat_stale_trial_callback'
+                    if 'heartbeat_stale_trial_callback' in inspect.signature(storages.RDBStorage).parameters
+                    else 'failed_trial_callback')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', optuna.exceptions.ExperimentalWarning)
+        storage = storages.RDBStorage(
+            url, engine_kwargs={'connect_args': {'timeout': 120}},   # wait for the other worker's transaction
+            heartbeat_interval=int(heartbeat.get('interval', 60)), grace_period=int(heartbeat.get('grace_period', 600)),
+            **{callback_arg: retry_cls(max_retry=int(heartbeat.get('max_retry', 1)))})
+    serialize_sqlite(storage.engine)
+    return storage
+
+
+def make_study(db_path, study_name, optuna_cfg, max_resource, heartbeat=None):
+    """Create or resume a study stored in its own SQLite file. heartbeat: see make_storage (None = plain SQLite).
+    optuna_cfg.sampler.constant_liar (default false): TPE treats other workers' running trials as bad results, so
+    parallel workers do not sample the same region at once."""
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     sampler_cfg = optuna_cfg.get('sampler', {})
     sampler = optuna.samplers.TPESampler(seed=optuna_cfg.get('seed', 0),
                                          multivariate=sampler_cfg.get('multivariate', True),
                                          group=sampler_cfg.get('group', True),
-                                         n_startup_trials=sampler_cfg.get('n_startup_trials', 10))
+                                         n_startup_trials=sampler_cfg.get('n_startup_trials', 10),
+                                         constant_liar=sampler_cfg.get('constant_liar', False))
     return optuna.create_study(study_name=study_name, direction=optuna_cfg.get('direction', 'minimize'),
                                sampler=sampler, pruner=make_pruner(optuna_cfg.get('pruner'), max_resource),
-                               storage=f'sqlite:///{os.path.abspath(db_path)}', load_if_exists=True)
+                               storage=make_storage(db_path, heartbeat), load_if_exists=True)
 
 
 FINISHED = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
@@ -249,11 +297,17 @@ def _save_matplotlib(ax, path):
     plt.close(fig)
 
 
-def save_study_outputs(study, out_dir, importance_seed=0):
+BASE_PLOTS = ('optimization_history', 'parallel_coordinate', 'param_importances', 'slice')
+EXTRA_PLOTS = ('contour', 'intermediate_values')   # opt-in (rl/tune_agent.py, 2026-12-11)
+
+
+def save_study_outputs(study, out_dir, importance_seed=0, plots=BASE_PLOTS):
     """Write trials.csv, best_params.json, param_importances.json and plots/ (HTML via plotly, PNG via matplotlib).
 
-    Plots: optimization_history, parallel_coordinate, param_importances, slice. Each is attempted
-    independently, so a failure (e.g. importances with < 2 completed trials) only skips that plot.
+    plots: any of BASE_PLOTS + EXTRA_PLOTS. 'contour' shows the two most important params (fANOVA; the first two
+    params if importances fail), 'intermediate_values' the values each trial reported (learning curves; pruned
+    trials stop early). Each plot is attempted independently, so a failure (e.g. importances with < 2 completed
+    trials) only skips that plot.
     """
     os.makedirs(out_dir, exist_ok=True)
     plot_dir = os.path.join(out_dir, 'plots')
@@ -266,15 +320,17 @@ def save_study_outputs(study, out_dir, importance_seed=0):
 
     params = common_params(study)
     evaluator = lambda: optuna.importance.FanovaImportanceEvaluator(seed=importance_seed)
+    importances = {}
     try:
         importances = optuna.importance.get_param_importances(study, evaluator=evaluator())
         with open(os.path.join(out_dir, 'param_importances.json'), 'w') as f:
             json.dump({k: float(v) for k, v in importances.items()}, f, indent=2)
     except Exception as e:   # noqa: BLE001 - needs >= 2 completed trials with varying params
         print(f"  Skipping param importances: {e!r}")
+    top2 = [p for p in importances if p in params][:2] or params[:2]
 
     vis, mvis = optuna.visualization, optuna.visualization.matplotlib
-    plots = {
+    makers = {
         'optimization_history': (lambda: _optimization_history_plotly(study),
                                  lambda: mvis.plot_optimization_history(study)),
         'parallel_coordinate': (lambda: vis.plot_parallel_coordinate(study, params=params),
@@ -284,10 +340,18 @@ def save_study_outputs(study, out_dir, importance_seed=0):
                               lambda: mvis.plot_param_importances(study, evaluator=evaluator())),
         'slice': (lambda: vis.plot_slice(study, params=params),
                   lambda: mvis.plot_slice(study, params=params)),
+        'contour': (lambda: vis.plot_contour(study, params=top2),
+                    lambda: mvis.plot_contour(study, params=top2)),
+        'intermediate_values': (lambda: vis.plot_intermediate_values(study),
+                                lambda: mvis.plot_intermediate_values(study)),
     }
+    unknown = set(plots) - set(makers)
+    if unknown:
+        raise ValueError(f"Unknown plots {sorted(unknown)}; choose from {list(makers)}")
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        for name, (make_html, make_png) in plots.items():
+        for name in plots:
+            make_html, make_png = makers[name]
             try:
                 make_html().write_html(os.path.join(plot_dir, f'{name}.html'))
             except Exception as e:   # noqa: BLE001

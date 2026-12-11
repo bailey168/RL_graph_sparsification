@@ -164,6 +164,10 @@ def main():
     else:
         print(f"Using device: {device} | Optuna, {n_trials} trials")
 
+    if cfg['paths'].get('predictor_output_dir'):
+        print(f"paths.predictor_output_dir is set: this run uses the predictor in {cfg['paths']['predictor_output_dir']} "
+              f"and does not train one")
+        sys.exit(1)
     failed = False
     for test in tests:
         for fc_type in fc_types:

@@ -8,7 +8,8 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from common.config import load_config
-from common.tuning import config_from_params, flatten_values, make_pruner, remaining_trials, suggest_config
+from common.tuning import (BASE_PLOTS, EXTRA_PLOTS, config_from_params, flatten_values, make_pruner, make_study,
+                           remaining_trials, save_study_outputs, suggest_config)
 
 
 def load_optuna_cfg():
@@ -113,6 +114,40 @@ def test_make_pruner_switch():
     assert isinstance(make_pruner({'type': 'none'}, 100), optuna.pruners.NopPruner)
     assert isinstance(make_pruner(None, 100), optuna.pruners.NopPruner)
     assert load_optuna_cfg()['optuna']['pruner']['enabled'] is False                # off by default
+    assert isinstance(make_pruner({'type': 'threshold', 'upper': 1.0}, 100), optuna.pruners.ThresholdPruner)
+
+
+def test_make_study_defaults_and_heartbeat(tmp_path):
+    """Defaults unchanged for the top-K sweep (plain SQLite, no constant liar); heartbeat + constant liar on request
+    (rl/tune_agent.py, 2026-12-11)."""
+    plain = make_study(str(tmp_path / 'a.db'), 'a', {'pruner': None}, 10)
+    assert plain._storage.get_heartbeat_interval() is None
+    assert plain.sampler._constant_liar is False
+    hb = make_study(str(tmp_path / 'b.db'), 'b', {'pruner': None, 'sampler': {'constant_liar': True}}, 10,
+                    heartbeat={'interval': 30, 'grace_period': 120, 'max_retry': 2})
+    assert hb._storage.get_heartbeat_interval() == 30
+    storage = hb._storage
+    get = getattr(storage, 'get_heartbeat_stale_trial_callback', None) or storage.get_failed_trial_callback
+    assert get()._max_retry == 2
+    assert hb.sampler._constant_liar is True
+
+
+def test_save_study_outputs_plots(tmp_path):
+    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=0))
+    for i in range(6):
+        t = study.ask({'a': optuna.distributions.FloatDistribution(0, 1),
+                       'b': optuna.distributions.FloatDistribution(0, 1)})
+        for step in range(3):
+            t.report(t.params['a'] + step, step)
+        study.tell(t, t.params['a'] + 2 * t.params['b'])
+    save_study_outputs(study, str(tmp_path / 'base'))   # default: the four base plots only
+    assert sorted(os.listdir(tmp_path / 'base' / 'plots')) == sorted(
+        f'{n}.{ext}' for n in BASE_PLOTS for ext in ('html', 'png'))
+    save_study_outputs(study, str(tmp_path / 'all'), plots=BASE_PLOTS + EXTRA_PLOTS)
+    for name in EXTRA_PLOTS:
+        assert (tmp_path / 'all' / 'plots' / f'{name}.png').exists(), name
+    with pytest.raises(ValueError, match='Unknown plots'):
+        save_study_outputs(study, str(tmp_path / 'x'), plots=('nope',))
 
 
 def test_gcn_v2_config_matches_gat_v2():

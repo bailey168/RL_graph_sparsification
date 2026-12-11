@@ -74,8 +74,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.config import load_config
 from common.data import parse_region_map
 from common.export_results import ParticipantDataError, auto_export, check_table
-from rl.setup import (agent_runs, pipeline_stage_dirs, rl_action, run_tag, run_variant, sparsity_lambda,
-                      stage_dir)
+from rl.setup import (agent_runs, pipeline_stage_dirs, rl_action, run_tag, run_variant, shared_predictor_dir,
+                      sparsity_lambda, stage_dir)
 from rl.study import gnn_tuning_mode
 from rl.timing import timing_rows
 
@@ -136,7 +136,7 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
             if len(same):
                 ax.plot(same['keep_frac'] * 100, same['test_r2'], 'x', color='black', ms=7,
                         label=f'top-K personal + {model_name}, RL split (seed {cfg["rl"]["seed"]})')
-    by_level = os.path.join(stage_dir(cfg, fc_type, test, 'predictor'), 'r2_by_level.csv')
+    by_level = os.path.join(shared_predictor_dir(cfg, fc_type, test), 'r2_by_level.csv')
     if os.path.exists(by_level):
         ref = pd.read_csv(by_level)
         ref = ref[ref['mask'] == 'topk'] if 'mask' in ref else ref.iloc[:0]
@@ -254,7 +254,7 @@ def retention_outputs(cfg, fc_type, test, final_dir, out_dir, tag, title):
 def rl_loss_curves(cfg, fc_type, test, out_dir):
     """loss_curves_{FC}_{TEST}.png/.csv: train/val loss per epoch (1-based) of the reward predictor and of every run's
     final GNN. Returns the long table (stage, sparsity_lambda, variant, epoch, train_loss, val_loss, lr), or None."""
-    sources = [('predictor', np.nan, '', stage_dir(cfg, fc_type, test, 'predictor'))]
+    sources = [('predictor', np.nan, '', shared_predictor_dir(cfg, fc_type, test))]
     sources += [('final', lam, variant or '', stage_dir(cfg, fc_type, test, 'final', lam, variant))
                 for lam, variant in agent_runs(cfg, fc_type, test)]
     frames = []
@@ -446,7 +446,7 @@ def agent_curves(cfg, fc_type, test, out_dir):
 
 def predictor_check(cfg, fc_type, test):
     """The shared reward predictor's full- vs empty-graph test R² (from predictor/metrics.json), for rl_results.csv."""
-    path = os.path.join(stage_dir(cfg, fc_type, test, 'predictor'), 'metrics.json')
+    path = os.path.join(shared_predictor_dir(cfg, fc_type, test), 'metrics.json')
     if not os.path.exists(path):
         return {}
     with open(path) as f:

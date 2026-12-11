@@ -502,6 +502,7 @@ python rl/predictor.py --tests GF && python rl/train_agent.py --tests GF && pyth
 python rl/summarize.py                                                                    # re-summarize by hand
 python rl/train_agent.py --tests GF --set rl.sparsity_lambda=0.02 && python rl/final_gnn.py --tests GF --set rl.sparsity_lambda=0.02   # one λ of the sweep (predictor shared)
 python common/export_results.py --config configs/rl.yaml                                 # aggregate-only copy into code_outputs/ (also runs after summaries)
+python rl/tune_agent.py --config configs/rl_v6_tune.yaml --init && python rl/tune_agent.py --config configs/rl_v6_tune.yaml --worker 0 && python rl/tune_agent.py --config configs/rl_v6_tune.yaml --report   # PPO Optuna study (2026-12-11; batch: jobs/batch_2026-12-13.sh)
 pytest tests && pytest -m slow                                                            # unit/pipeline + toy learning check
 ```
 
@@ -1265,4 +1266,114 @@ comparison with top-K. λ 0 (STOP is forced, so the sparsity bonus is a constant
 That is **~7–8.5 h** with 2 lanes on one GPU.
 ```bash
 bash jobs/batch_2026-12-12.sh 2>&1 | tee ../batch_2026-12-12.out
+```
+
+## Results (2026-12-11): batch 2026-12-12 (`code_outputs/rl_ppo_v6`, `code_outputs/rl_ppo_v6_nodes`)
+- **A. λ 0.04, 3 PPO seeds:** final test R² 0.101 ± 0.004 over PPO seeds (0.102 / 0.097 / 0.105) at keep 92–95%.
+  ≈ keep-all top-K (0.105) and top-K 80% (0.101). PPO-seed SD (0.004) > final-seed SD (0.003).
+- **B. Fixed keep vs top-K (same GCN), test R², RL − top-K 5-split mean:** 80% −0.005, 60% −0.014, 40% −0.019,
+  20% −0.030.
+  - Under the predictor the agent's edge choice ≈ random: at 20%, val R² agent 0.047, random 0.043,
+    weakest-|FC|-first 0.069.
+  - Spearman of the removal order vs |FC| 0.01–0.04; no excess overlap with top-|FC|.
+- **Diagnosis: the edge agent is under-trained, not unable to learn.**
+  - Normalised removal entropy 0.922 → 0.913 over 600 iterations: the policy stays near uniform.
+  - approx KL ≈ 0.007 per update vs target_kl 0.03: KL early stop never fired (always 4 epochs). Clip fraction ≈ 0.10.
+  - Patience 10 stopped most fixed-keep runs at iteration 140–180, best at 40–80. Eval noise (±0.005 val R²) is as
+    large as the progress.
+  - keep40-s1 escaped early stopping and improved to iteration 510: val R² 0.081 at 40% keep (full graph 0.087),
+    above weakest-|FC|-first (≈ 0.076). Final test R² 0.084 vs ≈ 0.07 for its siblings (top-K 0.094).
+  - PPO-seed SD of val R² at 40%: 0.013.
+- **C. Node action:** node predictor full-graph test R² 0.070 (edge predictor 0.084).
+  - Final test R² (one seed each): keep 82% 0.096, 52% 0.078, 27% 0.065. ≈ edge RL at 80–55%, better at 25% (edge
+    λ 0.1: 0.054), below top-K (20%: 0.084).
+  - Its order ≈ weakest-|FC|-first under the predictor, ≫ random: with 55 choices instead of 1485, the agent learns
+    an order.
+- **Half-B vs val gap:** half B already has higher full-graph R² than val before any pruning (0.095 vs 0.087), so most
+  of the agent's train/val gap is the subject sample, not overfitting.
+- **Dropout:** the policy has none (Embedding / Linear / LayerNorm / ELU / attention pooling; the 0.3 dropouts in
+  `rl_v6.yaml` are the predictor's and final GNN's).
+  - None is added: uncommon in PPO, and it would bias the ratio, since rollouts run in `eval()` and updates in
+    `train()`.
+  - The problem here is under-fitting.
+
+## Change (2026-12-11): Optuna PPO study 1 (user decisions)
+**Why:** the agents are under-trained (above). Tune the PPO hyperparameters with the architecture fixed.
+
+**Decisions (user, 2026-12-11).**
+| Topic | Decision |
+|---|---|
+| Setting | Edge action, free STOP (median rule), STOP warmup 30, v6 policy (GCN trunk, z only), **λ 0.06** (keeps ~83%, the removal order still counts; λ 0.04 keeps 92–95%). rl_ppo_v6's predictor, reused |
+| Searched | clip ε 0.1–0.3, **GAE λ** 0.8–1.0, lr 1e-4–3e-3 (log), entropy coef 1e-4–3e-2 (log), **γ 0.80–0.99** (never 1). epochs stay 4 (lr covers "how far per rollout"; epochs cost time linearly) |
+| target_kl | **Off** (never fired at 0.03); clip ε is the only step limit |
+| Objective | Mean over PPO seeds 0, 1 of each seed's best non-warmup val objective MSE − 0.06·(1 − keep), frozen predictor. Not plain MSE: that favours agents that don't prune. Same seeds in every trial |
+| Budget | ≤ 500 iterations, patience 30 evaluations (was 10) |
+| Trials | **40**, TPE (10 random start-up), trial 0 = the current defaults (control under the same budget). Median pruner from iteration 150 after 10 trials |
+| Lanes | **2 lanes on 1 GPU** (user: not 3). Each lane is a worker running one trial at a time, its 2 seeds alternating iterations in one process |
+| Confirmation | Same batch. Top 3 trials + defaults × PPO seeds 2, 3, 4 (12 agents). Selected = best mean val objective. Final GNNs (3 final seeds) for selected + defaults. Test read only here |
+| Study 2 | Deferred (user: study 1 only for now). Sparsity λ 0.02–0.12 + GAE λ, the rest from study 1; objectives val MSE and keep → Pareto front vs top-K; ~30 trials × 2 seeds, ~13–16 h |
+
+**Code.**
+- `rl/train_agent.py`: the loop is an `AgentTrainer` class.
+  - `step()` = one iteration + the evaluation when due; `done`; `finish()`.
+  - Options `check_eval` (half-B check evaluation, logged only) and `final_splits`.
+  - `train_agent()` drives it. **Bit-identical** to before: log.csv, evals.csv, best.pt and metrics.json of
+    golden runs (early stop, fixed keep with a PPO seed, resume from last.pt).
+- `rl/tune_agent.py` (new): `--init` (study + defaults as trial 0), worker (default, `--worker N`), `--completion`,
+  `--report`, `--select SEEDS`.
+  - Trial = one `AgentTrainer` per seed in lockstep, without the half-B check and test evaluations. A seed's run
+    equals a standalone `train_agent.py` run (tested); every random draw uses per-run generators.
+  - After each evaluation the seeds' mean best-so-far is reported for the pruner.
+  - Failures: OOM → FAIL + params re-queued once. Non-finite policy → pruned. Dead worker → heartbeat FAIL +
+    re-queue. `--completion` (alone) marks leftover RUNNING trials FAIL and re-queues failed params while trials are
+    still needed. Only complete + pruned trials count toward 40. A worker stops after 3 failed trials in a row
+    (e.g. repeated OOMs), so it cannot loop forever.
+  - Sampler seed = rl.tune.seed + 1000·worker + trials already in the study. With one seed, parallel or restarted
+    workers repeated each other's random start-up proposals (seen in the dry run).
+- `common/tuning.py`:
+  - `make_storage` / `make_study(heartbeat=)`: RDBStorage with heartbeat and retry, works with Optuna < and ≥ 4.9.
+  - **Serialized SQLite transactions** (`BEGIN IMMEDIATE`): without them two workers claimed the same queued trial
+    and ran it into one folder (4 of 5 concurrent test runs).
+  - `sampler.constant_liar`; `threshold` pruner (smoke / tests).
+  - `save_study_outputs(plots=)` adds contour (2 most important params) and intermediate values.
+  - Defaults unchanged for top-K.
+- `rl/setup.py`: `paths.predictor_output_dir` (`shared_predictor_dir`): reuse another output dir's finished
+  predictor. `rl/predictor.py` refuses to train when it is set. `rl/summarize.py` reads the predictor through it.
+- `configs/rl_v6_tune.yaml` (output `rl_ppo_v6_tune`).
+- Tests:
+  - `tests/test_rl_tune.py`: seed run = standalone agent; end to end with report, confirmation runs and select;
+    2 concurrent workers (cap, no shared trials, unique params, results unchanged); forced prune; completion after a
+    killed worker; heartbeat retry; OOM re-queued once and never counted; worker stops after 3 failures in a row;
+    non-finite → pruned; `--set` floats round-trip.
+  - `tests/test_tuning.py`: make_study defaults/heartbeat, plots.
+
+**Outputs.**
+- `{out}/FC55/GF/tune/ppo/`: study.db, trials.csv, best_params.json, param_importances.json, plots/ (HTML + PNG),
+  top3_overrides.txt, selected_params.json, and `trial{n}/seed{s}/agent/`.
+- `{out}/summary/`, exported:
+  - `tune_ppo_trials.csv`, `tune_ppo_importance.csv`, `tune_ppo_confirmation.csv`;
+  - `tune_ppo_curves.csv/.png` (top 5 + defaults);
+  - `tune_ppo_{optimization_history, parallel_coordinate, param_importances, slice, contour,
+    intermediate_values}.png`;
+  - the usual RL summaries for the confirmation runs (`ppo_seeds_*` groups `t{n}-s{k}` / `default-s{k}`).
+
+**Batch `jobs/batch_2026-12-13.sh`** (2 lanes on one GPU):
+1. Smoke on full data (~20 min): init, 2 trials, forced prune, a killed worker recovered by `--completion`, report,
+   confirmation agent, select, final GNN, diagnose, summarize. Then peak GPU memory per worker vs free memory: stops if
+   2 × peak × 1.25 does not fit.
+2. `--init`, 2 workers (each restarted once after an error exit).
+3. Completion pass.
+4. Report (`SKIP_CONFIRM=1` stops here).
+5. Confirmation queue (12 agents) + completion pass, `--select 2 3 4`.
+6. Final GNNs (selected + defaults × PPO seeds 2–4, extra seeds 1 2) + completion pass.
+7. Diagnose, summarize, export, participant check.
+
+**Dry-run tested** locally on the synthetic CSV (real scripts, tiny budgets):
+- injected worker crash → restarted;
+- injected confirmation failure → finished by the completion pass;
+- all summaries and plots exported.
+
+**Estimate:** study ~13–17 h, confirmation ~4 h: ~17–21 h.
+```bash
+bash jobs/batch_2026-12-13.sh 2>&1 | tee ../batch_2026-12-13.out
 ```
