@@ -11,20 +11,24 @@ sparsity_lambda is the error the agent may give up to remove every edge (0 = pre
 
 Rows leave only by stopping or reaching the end, so every active row has taken the same number of steps t, and they
 all remove the same number of edges next (schedule[t] - schedule[t+1]).
+action (rl.action, 2026-12-12): 'edges' (removal_schedule, 5% of the edges a step) or 'nodes' (node_schedule: each step
+isolates one node of the complete graph, so it removes N - t - 1 edges in every row; n_steps = N - 1). The env only
+sees edge masks either way: the policy turns its action into the edges to drop.
 """
 import torch
 
-from rl.masking import removal_schedule
+from rl.masking import action_schedule
 from rl.study import predict_masked
 
 
 class PruningEnv:
-    def __init__(self, predictor, data, n_steps=20, predict_batch_size=4096, sparsity_lambda=0.0):
+    def __init__(self, predictor, data, n_steps=20, predict_batch_size=4096, sparsity_lambda=0.0, action='edges'):
         self.predictor = predictor
         self.data = data
         self.n_steps = n_steps
         self.sparsity_lambda = float(sparsity_lambda)
-        self.schedule = removal_schedule(data.num_edges, n_steps)
+        self.action = action
+        self.schedule = action_schedule(action, data.num_edges, data.num_nodes, n_steps)
         self.predict_batch_size = predict_batch_size
 
     def _predict(self, subjects, mask):

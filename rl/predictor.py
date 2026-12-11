@@ -14,6 +14,10 @@ accumulated across resumes), metrics.json (written last; includes time_*_min and
 R² beats the empty graph by at least MIN_FC_GAIN; if not, the predictor collapsed to demographics only and every
 reward it gives the agent is noise, so do not train an agent on it).
 Optuna mode also writes study.db, trials.csv, best_params.json and plots/.
+Node action (rl.action: nodes, 2026-12-12, configs/rl_v6_nodes.yaml): the training masks isolate a random number of
+random nodes instead (0..N-1 nodes, uniform; rl/masking.py random_node_masks), val/test are node-level stratified, and
+r2_by_level.csv has one row per node level ('random_node': random nodes isolated, 'topk': top-|FC| edges at the same
+edge count).
 
 Example:
     python rl/predictor.py --tests GF --max-subjects 2000 --max-epochs 5
@@ -35,8 +39,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from rl.masking import level_masks, removal_schedule, stratified_masks, topk_masks
-from rl.setup import base_parser, get_device, load_cli_config, load_rl_data, stage_dir
+from rl.masking import (action_schedule, level_masks, node_masks_for_counts, stratified_action_masks,
+                        topk_masks)
+from rl.setup import base_parser, get_device, load_cli_config, load_rl_data, rl_action, stage_dir
 from rl.study import (gnn_tuning_mode, load_trained_gnn, original_scale_metrics, predict_masked,
                       train_stage_gnn)
 from rl.timing import TIMING_FILE, StageTimer
@@ -60,16 +65,20 @@ def raw_fc_magnitude(subjects, edge_pre):
     return (subjects.edge_vals * scale + mean).abs()
 
 
-def r2_by_level(model, subjects, data, n_steps, y_pre, seed):
+def r2_by_level(model, subjects, data, n_steps, y_pre, seed, action='edges'):
     """Test metrics per schedule level, on random masks ('random': a sanity check that the predictor works at every
-    sparsity) and on personal top-|FC| masks ('topk': the top-K rule, a reference for the agent)."""
+    sparsity; 'random_node' for the node action: that many random nodes isolated) and on personal top-|FC| masks
+    ('topk': the top-K rule, a reference for the agent)."""
     generator = torch.Generator().manual_seed(seed + 3)
-    schedule = removal_schedule(data.num_edges, n_steps)
+    schedule = action_schedule(action, data.num_edges, data.num_nodes, n_steps)
     scores = raw_fc_magnitude(subjects, data.preprocessors['edge'])
     rows = []
-    for mask_type in ('random', 'topk'):
+    for mask_type in ('random_node' if action == 'nodes' else 'random', 'topk'):
         for level, k in enumerate(schedule):
-            if mask_type == 'random':
+            if mask_type == 'random_node':
+                mask = node_masks_for_counts(torch.full((len(subjects),), level, dtype=torch.long), data.edge_list,
+                                             data.num_nodes, generator)
+            elif mask_type == 'random':
                 mask = level_masks(len(subjects), data.num_edges, level, n_steps, generator)
             else:
                 mask = topk_masks(scores, k)
@@ -82,8 +91,11 @@ def r2_by_level(model, subjects, data, n_steps, y_pre, seed):
 
 def plot_by_level(df, path, title):
     fig, ax = plt.subplots(figsize=(6, 4))
-    for mask_type, label in (('random', 'random edges'), ('topk', 'top-|FC| edges (top-K rule)')):
+    for mask_type, label in (('random', 'random edges'), ('random_node', 'random nodes isolated'),
+                             ('topk', 'top-|FC| edges (top-K rule)')):
         sub = df[df['mask'] == mask_type]
+        if not len(sub):
+            continue
         ax.plot(sub['keep_frac'] * 100, sub['r2'], marker='o', label=label)
     ax.legend()
     ax.set_xlabel('Edges kept (%)')
@@ -96,25 +108,26 @@ def plot_by_level(df, path, title):
 
 
 def run_predictor(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
-    seed, n_steps = cfg['rl']['seed'], cfg['rl']['n_steps']
+    seed, n_steps, action = cfg['rl']['seed'], cfg['rl']['n_steps'], rl_action(cfg['rl'])
+    action_schedule(action, data.num_edges, data.num_nodes, n_steps)   # checks n_steps / the complete graph
     generator = torch.Generator().manual_seed(seed + 2)
     sets = {'train': data.sets['train_pred'], 'val': data.sets['val'], 'test': data.sets['test']}
-    masks = {'train': None,   # random keep level + random edges, redrawn every batch
-             'val': stratified_masks(len(sets['val']), data.num_edges, n_steps, generator),
-             'test': stratified_masks(len(sets['test']), data.num_edges, n_steps, generator)}
+    masks = {'train': None,   # random keep level + random edges (or random nodes), redrawn every batch
+             **{name: stratified_action_masks(len(sets[name]), action, data.edge_list, data.num_nodes, n_steps,
+                                              generator) for name in ('val', 'test')}}
     label = f"{fc_type}|{test}|predictor"
     with timer.section('gnn_training'):
         res = train_stage_gnn(cfg, out_dir, label, data, sets, masks, device, n_trials)
 
     with timer.section('eval_by_level'):
         model = load_trained_gnn(out_dir, data.num_nodes, data.demo_dim, device)
-        by_level = r2_by_level(model, data.sets['test'], data, n_steps, data.preprocessors['y'], seed)
+        by_level = r2_by_level(model, data.sets['test'], data, n_steps, data.preprocessors['y'], seed, action)
         by_level.to_csv(os.path.join(out_dir, 'r2_by_level.csv'), index=False)
         plot_by_level(by_level, os.path.join(out_dir, 'r2_by_level.png'), f"Reward predictor | {fc_type} {test}")
     timer.finish()
 
     saved = res['saved']
-    random = by_level[by_level['mask'] == 'random']
+    random = by_level[by_level['mask'].isin(['random', 'random_node'])]
     fc_gain = float(random['r2'].iloc[0] - random['r2'].iloc[-1])
     if fc_gain < MIN_FC_GAIN:
         print(f"  WARNING: reward predictor barely uses FC: full-graph test R² {random['r2'].iloc[0]:.4f} vs empty "
@@ -127,7 +140,7 @@ def run_predictor(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
            'n_failed': res['states']['failed'], 'study_minutes': res['study_minutes'],
            **{k: saved[k] for k in saved if k.split('_')[0] in ('train', 'val', 'test')},
            'test_r2_full_graph': float(random['r2'].iloc[0]), 'test_r2_empty_graph': float(random['r2'].iloc[-1]),
-           'predictor_uses_fc': fc_gain >= MIN_FC_GAIN,
+           'predictor_uses_fc': fc_gain >= MIN_FC_GAIN, 'action': action,
            **res['best_values'], **res.get('retry', {}), **timer.flat()}
     write_json(os.path.join(out_dir, 'metrics.json'), row)   # written last: marks the stage as complete
     return row

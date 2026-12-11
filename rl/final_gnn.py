@@ -52,7 +52,7 @@ from rl.env import PruningEnv
 from rl.ppo import greedy_metrics, run_greedy
 from rl.predictor import STUDY_FILES, clear_stage
 from rl.setup import (SPLITS, agent_variant, base_parser, get_device, greedy_stop_rule, load_cli_config, load_rl_data,
-                      pipeline_stage_dirs, run_tag, run_variant, sparsity_lambda, stage_dir)
+                      pipeline_stage_dirs, rl_action, run_tag, run_variant, sparsity_lambda, stage_dir)
 from rl.study import gnn_tuning_mode, run_fixed_training, train_stage_gnn
 from rl.summarize import auto_summarize
 from rl.train_agent import load_agent, load_frozen_predictor
@@ -78,7 +78,7 @@ def agent_keeps_all(agent_dir, stop_rule='threshold'):
 def prune_all(cfg, data, predictor, policy, out_dir):
     """Greedy agent masks for train/val/test, saved as .npy. Returns ({split: mask tensor}, frozen-predictor metrics)."""
     lam = sparsity_lambda(cfg)
-    env = PruningEnv(predictor, data, cfg['rl']['n_steps'], sparsity_lambda=lam)
+    env = PruningEnv(predictor, data, cfg['rl']['n_steps'], sparsity_lambda=lam, action=rl_action(cfg['rl']))
     masks, metrics = {}, {}
     stop_rule = greedy_stop_rule(cfg['rl'])
     for name in SPLITS:
@@ -118,6 +118,7 @@ def run_final(cfg, fc_type, test, data, out_dir, device, n_trials, timer):
     row = {'fc': fc_type, 'test': test, 'stage': 'final', 'sparsity_lambda': sparsity_lambda(cfg),
            'variant': run_variant(cfg), 'agent_variant': agent_variant(cfg), 'greedy_stop': greedy_stop_rule(cfg['rl']),
            'fixed_keep': policy_fixed_keep, 'predictor_variant': cfg['rl'].get('predictor_variant') or '',
+           'action': rl_action(cfg['rl']),
            'n_train': len(sets['train']), 'n_val': len(sets['val']), 'n_test': len(sets['test']),
            **{f'{name}_keep_frac_mean': keep[name].mean().item() for name in SPLITS},
            **{f'{name}_keep_frac_sd': keep[name].std().item() for name in SPLITS},
@@ -151,17 +152,24 @@ def saved_masks(out_dir, device):
             for name in SPLITS}
 
 
+SEED_EPOCH_KEYS = ('best_epoch', 'epochs_run')
+
+
 def seed_metrics(metrics, out_dir, main_seed, seeds):
-    """metrics.json fields for every finished seed: {split}_r2_seed{s}, {val,test}_r2_seeds_mean / _sd, n_final_seeds.
+    """metrics.json fields for every finished seed: {split}_r2_seed{s}, {val,test}_r2_seeds_mean / _sd, n_final_seeds,
+    and (2026-12-11) best_epoch_seed{s} / epochs_run_seed{s}, to see which seeds ran into training.max_epochs.
     The main run (final/) is main_seed."""
     per_seed = {main_seed: {f'{name}_r2': metrics[f'{name}_r2'] for name in SEED_SPLITS}}
+    epochs = {main_seed: {k: metrics.get(k) for k in SEED_EPOCH_KEYS}}
     for s in seeds:
         path = os.path.join(seed_dir(out_dir, s), 'best_trial.json')
         if os.path.exists(path):
             with open(path) as f:
                 saved = json.load(f)
             per_seed[s] = {f'{name}_r2': saved[f'{name}_r2'] for name in SEED_SPLITS}
+            epochs[s] = {k: saved.get(k) for k in SEED_EPOCH_KEYS}
     out = {f'{name}_r2_seed{s}': v[f'{name}_r2'] for s, v in sorted(per_seed.items()) for name in SEED_SPLITS}
+    out.update({f'{k}_seed{s}': v[k] for s, v in sorted(epochs.items()) for k in SEED_EPOCH_KEYS})
     for name in ('val', 'test'):
         vals = np.array([v[f'{name}_r2'] for v in per_seed.values()])
         out[f'{name}_r2_seeds_mean'] = float(vals.mean())

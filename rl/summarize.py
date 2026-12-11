@@ -32,6 +32,20 @@ e.g. lam0.04_bs1024 for the PPO batch-size ablation); {run}/agent/ and, once tra
                                        previous round, and the final GNN's val / test R²; with extra final seeds
                                        (2026-12-11) also their mean ± SD and the change vs the previous round of the
                                        chain, paired by training seed (mean ± SD of the per-seed differences)
+  ppo_seeds_{FC}_{TEST}.csv            (2026-12-12) one row per run group = runs that differ only in the PPO seed (variant
+                                       tag ending in s{k}: lam0.04 + lam0.04_s1 + lam0.04_s2, lam0_keep20 + lam0_keep20-s1
+                                       + ...): final val / test R² as mean ± SD over PPO seeds (each PPO seed = the mean
+                                       of its final-GNN seeds), the mean SD over final seeds within a PPO seed, keep
+  fixed_keep_vs_topk_{FC}_{TEST}.csv   (2026-12-12) the fixed-keep groups of ppo_seeds_* next to top-K (paths.topk_results)
+                                       at the same keep: on the RL split (split seed = rl.seed) and over all splits, the
+                                       RL − top-K difference, and (if rl/diagnose_removal.py ran first) the similarity of
+                                       the agents' masks to top-K (topk_similarity_*, greedy scope, val) and the
+                                       frozen-predictor R² minus top-K at that level (fixed_keep_*), mean ± SD over PPO seeds
+  rl_results.csv also flags hit_max_epochs (the main final GNN ran to training.max_epochs) and
+  n_seeds_hit_max_epochs (final-GNN seeds that did, from epochs_run_seed{s}). rl_vs_topk_* shows one point per run
+  group (mean ± SD over PPO seeds when a group has several, else over final-GNN seeds).
+  Node action (rl.action: nodes): keep levels are read from the masks (C(N − t, 2) edges after t nodes), and the
+  keep histograms use 2.5% bins.
 rl/diagnose_removal.py adds removal_quality_* / removal_objective_* / greedy_rules_* / fixed_keep_* /
 feature_importance_* files to the same folder. Fixed-keep runs (rl.fixed_keep) and median-rule runs (rl.greedy_stop) are
 ordinary runs here (their variant tag, e.g. lam0_keep80, lam0.06_median); agent_runs_* has fixed_keep / greedy_stop.
@@ -60,8 +74,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.config import load_config
 from common.data import parse_region_map
 from common.export_results import ParticipantDataError, auto_export, check_table
-from rl.masking import removal_schedule
-from rl.setup import agent_runs, pipeline_stage_dirs, run_tag, run_variant, sparsity_lambda, stage_dir
+from rl.setup import (agent_runs, pipeline_stage_dirs, rl_action, run_tag, run_variant, sparsity_lambda,
+                      stage_dir)
 from rl.study import gnn_tuning_mode
 from rl.timing import timing_rows
 
@@ -128,7 +142,7 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
         ref = ref[ref['mask'] == 'topk'] if 'mask' in ref else ref.iloc[:0]
         if len(ref):
             ax.plot(ref['keep_frac'] * 100, ref['r2'], ':', color='grey', label='top-|FC| + frozen reward predictor')
-    runs = runs.sort_values('test_keep_frac_mean')
+    runs = plot_groups(runs).sort_values('test_keep_frac_mean')
     fixed = runs['fixed_keep'].notna() if 'fixed_keep' in runs else pd.Series(False, index=runs.index)
     # learned-STOP runs form the λ curve; fixed-keep runs (rl.fixed_keep: only which edges is learned) are single points
     for sub, color, line, name in ((runs[~fixed], 'crimson', '-', 'RL agent'),
@@ -136,12 +150,9 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
         if not len(sub):
             continue
         x, xerr = sub['test_keep_frac_mean'] * 100, sub['test_keep_frac_sd'] * 100
-        if 'test_r2_seeds_mean' in sub:   # extra final-GNN seeds (final_gnn.py --extra-seeds): mean ± SD over seeds
-            y = sub['test_r2_seeds_mean'].fillna(sub['test_r2'])
-            yerr = sub['test_r2_seeds_sd'].fillna(0.0)
-            seeds_label = ' (mean ± SD over training seeds)'
-        else:
-            y, yerr, seeds_label = sub['test_r2'], None, ''
+        y, yerr = sub['plot_test_r2'], sub['plot_test_r2_sd'].fillna(0.0)
+        seeds_label = (' (mean ± SD over PPO seeds, else training seeds)' if (sub['n_ppo_seeds'] > 1).any()
+                       else ' (mean ± SD over training seeds)' if (sub['n_final_seeds'] > 1).any() else '')
         ax.errorbar(x, y, xerr=xerr, yerr=yerr, marker='*', ls=line, ms=12, color=color, capsize=4,
                     label=f'{name} + final {model_name}{seeds_label}')
         ax.errorbar(x, sub['predictor_test_r2'], xerr=xerr, marker='o', ls='--' if line == '-' else 'none', mfc='none',
@@ -160,14 +171,12 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
     plt.close(fig)
 
 
-def keep_levels(stop_step, num_edges, n_steps):
-    schedule = np.array(removal_schedule(num_edges, n_steps))
-    return schedule[stop_step] / num_edges
-
-
-def plot_keep_hist(keep, title, n_steps, out_path):
+def plot_keep_hist(keep, title, n_steps, out_path, action='edges'):
     fig, ax = plt.subplots(figsize=(6, 4))
-    bins = np.linspace(0, 100, n_steps + 2) - 100 / (2 * n_steps)
+    if action == 'nodes':   # C(N − t, 2) levels: uneven, so plain 2.5% bins
+        bins = np.linspace(0, 100, 41)
+    else:
+        bins = np.linspace(0, 100, n_steps + 2) - 100 / (2 * n_steps)
     ax.hist(keep * 100, bins=bins, edgecolor='white')
     ax.set_xlabel("Edges kept at the agent's STOP (%)")
     ax.set_ylabel('Test subjects')
@@ -573,6 +582,176 @@ def refine_table(cfg, fc_type, test, out_dir):
     return df
 
 
+def epoch_flags(row, max_epochs):
+    """hit_max_epochs: the main final GNN ran to training.max_epochs (no early stop); n_seeds_hit_max_epochs: how many
+    of its training seeds did (epochs_run_seed{s}, final_gnn.py --extra-seeds; NaN without them)."""
+    seeds = [v for k, v in row.items() if k.startswith('epochs_run_seed') and v is not None]
+    epochs_run = row.get('epochs_run')
+    return {'hit_max_epochs': bool(epochs_run is not None and epochs_run >= max_epochs),
+            'n_seeds_hit_max_epochs': int(sum(v >= max_epochs for v in seeds)) if seeds else np.nan}
+
+
+PPO_SEED_RE = re.compile(r'^(?:(?P<base>.+)-)?s(?P<seed>\d+)$')   # s1, keep20-s2: the same run with another PPO seed
+
+
+def ppo_group(variant):
+    """Variant without its PPO-seed suffix: 's1' -> None (the main run's group), 'keep20-s2' -> 'keep20',
+    'keep20' -> 'keep20', None -> None."""
+    variant = clean_variant(variant)
+    if variant is None:
+        return None
+    m = PPO_SEED_RE.match(variant)
+    return m.group('base') if m else variant
+
+
+def run_final_r2(row, split):
+    """A run's final-GNN R² on a split: the mean over its final-GNN seeds when it has several."""
+    value = row.get(f'{split}_r2_seeds_mean')
+    return row.get(f'{split}_r2') if value is None or pd.isna(value) else value
+
+
+def group_runs(runs):
+    """{(λ, group): [run rows]} over final-GNN rows (runs: DataFrame of rl_results rows), in a stable order."""
+    groups = {}
+    for _, row in runs.iterrows():
+        groups.setdefault((float(row['sparsity_lambda']), ppo_group(row.get('variant'))), []).append(row)
+    return groups
+
+
+def sd(values):
+    values = np.asarray([v for v in values if v is not None and not pd.isna(v)], dtype=float)
+    return float(values.std(ddof=1)) if len(values) > 1 else np.nan
+
+
+def mean(values):
+    values = np.asarray([v for v in values if v is not None and not pd.isna(v)], dtype=float)
+    return float(values.mean()) if len(values) else np.nan
+
+
+def plot_groups(runs):
+    """One plot point per run group: keep and predictor R² averaged over PPO seeds; plot_test_r2 = mean over PPO
+    seeds of each run's final-seed mean, plot_test_r2_sd = SD over PPO seeds (or over final seeds for a single PPO
+    seed)."""
+    rows = []
+    for (lam, group), members in group_runs(runs).items():
+        first = members[0]
+        final_r2 = [run_final_r2(m, 'test') for m in members]
+        n_final = int(np.nanmax([m.get('n_final_seeds', 1) if not pd.isna(m.get('n_final_seeds', np.nan)) else 1
+                                 for m in members]))
+        rows.append({'sparsity_lambda': lam, 'variant': group,
+                     'fixed_keep': first.get('fixed_keep', np.nan),
+                     'test_keep_frac_mean': mean([m['test_keep_frac_mean'] for m in members]),
+                     'test_keep_frac_sd': mean([m['test_keep_frac_sd'] for m in members]),
+                     'predictor_test_r2': mean([m.get('predictor_test_r2') for m in members]),
+                     'plot_test_r2': mean(final_r2),
+                     'plot_test_r2_sd': (sd(final_r2) if len(members) > 1
+                                         else first.get('test_r2_seeds_sd', np.nan)),
+                     'n_ppo_seeds': len(members), 'n_final_seeds': n_final})
+    return pd.DataFrame(rows)
+
+
+def ppo_seed_table(cfg, fc_type, test, runs, out_dir):
+    """ppo_seeds_{FC}_{TEST}.csv (see the module docstring). Returns the frame."""
+    rows = []
+    for (lam, group), members in group_runs(runs).items():
+        seeds = []
+        for m in members:
+            agent = read_metrics(stage_dir(cfg, fc_type, test, 'agent', lam, clean_variant(m.get('variant')))) or {}
+            seeds.append(agent.get('ppo_seed', cfg['rl']['seed']))
+        row = {'fc': fc_type, 'test': test, 'sparsity_lambda': lam, 'group': group or '',
+               'fixed_keep': members[0].get('fixed_keep', np.nan), 'action': members[0].get('action') or 'edges',
+               'n_ppo_seeds': len(members), 'ppo_seeds': ' '.join(str(s) for s in sorted(seeds)),
+               'runs': ' '.join(run_tag(lam, clean_variant(m.get('variant'))) for m in members),
+               'n_final_seeds_min': int(min(m.get('n_final_seeds', 1) if not pd.isna(m.get('n_final_seeds', np.nan))
+                                            else 1 for m in members)),
+               'test_keep_frac_mean': mean([m['test_keep_frac_mean'] for m in members]),
+               'test_keep_frac_mean_sd_over_ppo_seeds': sd([m['test_keep_frac_mean'] for m in members]),
+               'predictor_test_r2_mean': mean([m.get('predictor_test_r2') for m in members])}
+        for split in ('val', 'test'):
+            values = [run_final_r2(m, split) for m in members]
+            row[f'final_{split}_r2_mean'] = mean(values)
+            row[f'final_{split}_r2_sd_over_ppo_seeds'] = sd(values)
+            row[f'final_{split}_r2_within_ppo_seed_sd'] = mean([m.get(f'{split}_r2_seeds_sd') for m in members])
+        rows.append(row)
+    df = pd.DataFrame(rows).sort_values(['fixed_keep', 'sparsity_lambda', 'group'], na_position='first')
+    df.to_csv(os.path.join(out_dir, f'ppo_seeds_{fc_type}_{test}.csv'), index=False)
+    multi = df[df['n_ppo_seeds'] > 1]
+    if len(multi):
+        print(f"Runs with several PPO seeds ({fc_type} {test}; final R² mean ± SD over PPO seeds):")
+        print(multi[['sparsity_lambda', 'group', 'n_ppo_seeds', 'n_final_seeds_min', 'test_keep_frac_mean',
+                     'final_test_r2_mean', 'final_test_r2_sd_over_ppo_seeds', 'final_test_r2_within_ppo_seed_sd']]
+              .round(4).to_string(index=False))
+    return df
+
+
+def topk_at(topk, keep, split_seed=None):
+    """Top-K personal rows at one keep level (optionally one split seed)."""
+    sub = topk[(topk['mask'] == 'personal') & np.isclose(topk['keep_frac'], keep)]
+    if split_seed is not None and 'split_seed' in sub:
+        sub = sub[sub['split_seed'] == split_seed]
+    return sub
+
+
+def fixed_keep_vs_topk(cfg, fc_type, test, groups, out_dir):
+    """fixed_keep_vs_topk_{FC}_{TEST}.csv (see the module docstring); None without fixed-keep runs."""
+    path = os.path.join(out_dir, f'fixed_keep_vs_topk_{fc_type}_{test}.csv')
+    fixed = groups[groups['fixed_keep'].notna()] if 'fixed_keep' in groups else groups.iloc[:0]
+    if not len(fixed):
+        if os.path.exists(path):
+            os.remove(path)
+        return None
+    topk_path = topk_results_path(cfg)
+    topk = pd.read_csv(topk_path) if topk_path and os.path.exists(topk_path) else None
+    if topk is not None:
+        topk = topk[(topk['fc'] == fc_type) & (topk['test'] == test)]
+        if 'mask' not in topk:
+            topk['mask'] = 'personal'
+    sim_path = os.path.join(out_dir, f'topk_similarity_{fc_type}_{test}.csv')
+    sim = pd.read_csv(sim_path) if os.path.exists(sim_path) else None
+    fk_path = os.path.join(out_dir, f'fixed_keep_{fc_type}_{test}.csv')
+    fk = pd.read_csv(fk_path) if os.path.exists(fk_path) else None
+    rows = []
+    for _, g in fixed.iterrows():
+        keep, runs = float(g['fixed_keep']), g['runs'].split()
+        row = {k: g[k] for k in ('fc', 'test', 'fixed_keep', 'sparsity_lambda', 'group', 'n_ppo_seeds', 'ppo_seeds',
+                                 'n_final_seeds_min', 'final_val_r2_mean', 'final_val_r2_sd_over_ppo_seeds',
+                                 'final_test_r2_mean', 'final_test_r2_sd_over_ppo_seeds',
+                                 'final_test_r2_within_ppo_seed_sd')}
+        if topk is not None:
+            for name, sub in (('rl_split', topk_at(topk, keep, cfg['rl']['seed'])), ('all_splits', topk_at(topk, keep))):
+                for split in ('val', 'test'):
+                    col = sub[f'{split}_r2'] if f'{split}_r2' in sub else []
+                    row[f'topk_{name}_{split}_r2_mean'] = mean(col)
+                    row[f'topk_{name}_{split}_r2_sd'] = sd(col)
+                row[f'topk_{name}_n'] = len(sub)
+            for split in ('val', 'test'):
+                row[f'{split}_r2_rl_minus_topk_rl_split'] = row[f'final_{split}_r2_mean'] - row[f'topk_rl_split_{split}_r2_mean']
+                row[f'{split}_r2_rl_minus_topk_all_splits'] = (row[f'final_{split}_r2_mean']
+                                                              - row[f'topk_all_splits_{split}_r2_mean'])
+        if sim is not None:
+            sub = sim[(sim['scope'] == 'greedy') & (sim['split'] == 'val') & sim['run'].isin(runs)]
+            for col in ('excess_top_fc', 'excess_shared', 'pairwise_jaccard_agent', 'pairwise_jaccard_top_fc',
+                        'pos_frac_agent', 'pos_frac_top_fc', 'retention_corr_top_fc', 'spearman_removal_vs_absfc_mean'):
+                if col in sub:
+                    row[f'sim_val_{col}_mean'] = mean(sub[col])
+                    row[f'sim_val_{col}_sd'] = sd(sub[col])
+        if fk is not None:
+            sub = fk[(fk['order'] == 'agent') & (fk['split'] == 'val') & fk['run'].isin(runs)]
+            if len(sub):
+                row['predictor_val_r2_agent_mean'] = mean(sub['r2'])
+                row['predictor_val_r2_minus_weak_fc_first_mean'] = mean(sub['r2_minus_weak_fc_first'])
+                row['predictor_val_r2_minus_weak_fc_first_sd'] = sd(sub['r2_minus_weak_fc_first'])
+        rows.append(row)
+    df = pd.DataFrame(rows).sort_values('fixed_keep')
+    df.to_csv(path, index=False)
+    cols = ['fixed_keep', 'n_ppo_seeds', 'final_test_r2_mean', 'final_test_r2_sd_over_ppo_seeds',
+            'topk_rl_split_test_r2_mean', 'topk_all_splits_test_r2_mean', 'test_r2_rl_minus_topk_rl_split',
+            'sim_val_excess_top_fc_mean', 'sim_val_pairwise_jaccard_agent_mean', 'sim_val_pairwise_jaccard_top_fc_mean']
+    print(f"Fixed-keep agents vs top-K ({fc_type} {test}):")
+    print(df[[c for c in cols if c in df]].round(4).to_string(index=False))
+    return df
+
+
 def summarize(cfg):
     output_dir = cfg['paths']['output_dir']
     out_dir = os.path.join(output_dir, 'summary')
@@ -600,19 +779,21 @@ def summarize(cfg):
                 with open(metrics_path) as f:
                     row = {'variant': variant, **json.load(f), **check}
                 runs.append(row)
+                row.update(epoch_flags(row, cfg['training']['max_epochs']))
                 tag = f'{fc_type}_{test}_{run_tag(lam, variant)}'
-                stop_step = np.load(os.path.join(final_dir, 'stop_step_test.npy')).astype(int)
                 eids = np.load(os.path.join(final_dir, 'eids_test.npy'))
-                num_edges = np.load(os.path.join(final_dir, 'stopped_masks_test.npy'), mmap_mode='r').shape[1]
-                keep = keep_levels(stop_step, num_edges, n_steps)
+                masks = np.load(os.path.join(final_dir, 'stopped_masks_test.npy'))
+                keep = masks.sum(1) / masks.shape[1]   # = schedule[stop step] / E for either action
                 plot_keep_hist(keep, f'{fc_type} | {test} | {run_label(lam, variant)}', n_steps,
-                               os.path.join(out_dir, f'keep_hist_{tag}.png'))
+                               os.path.join(out_dir, f'keep_hist_{tag}.png'), rl_action(cfg['rl']))
                 r2_by_keep(final_dir, keep, eids).to_csv(os.path.join(out_dir, f'r2_by_keep_{tag}.csv'), index=False)
                 retention_outputs(cfg, fc_type, test, final_dir, out_dir, tag,
                                   f'{fc_type} | {test} | {run_label(lam, variant)}')
             if runs:
                 plot_vs_topk(cfg, fc_type, test, pd.DataFrame(runs),
                              os.path.join(out_dir, f'rl_vs_topk_{fc_type}_{test}.png'))
+                groups = ppo_seed_table(cfg, fc_type, test, pd.DataFrame(runs), out_dir)
+                fixed_keep_vs_topk(cfg, fc_type, test, groups, out_dir)
                 rows += runs
     if not rows:
         print(f"No finished final GNNs under {output_dir}")
@@ -620,7 +801,7 @@ def summarize(cfg):
     df = pd.DataFrame(rows)
     df.to_csv(os.path.join(out_dir, 'rl_results.csv'), index=False)
     cols = ['fc', 'test', 'sparsity_lambda', 'variant', 'reward_predictor_test_r2_full_graph', 'test_r2', 'predictor_test_r2', 'predictor_test_r2_full', 'test_keep_frac_mean',
-            'test_keep_frac_sd', 'pipeline_minutes_total']
+            'test_keep_frac_sd', 'hit_max_epochs', 'n_seeds_hit_max_epochs', 'pipeline_minutes_total']
     print(df[[c for c in cols if c in df]].to_string(index=False))
     print(f"Summary written to {out_dir}")
     return df

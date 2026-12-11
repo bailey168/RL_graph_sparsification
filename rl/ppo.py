@@ -49,7 +49,7 @@ def collect_rollout(policy, env, subjects, generator, gamma=1.0, lam=0.95):
     B, E = len(subjects), env.data.num_edges
     device = subjects.y.device
     K = env.n_steps
-    max_m = max(env.schedule[k] - env.schedule[k + 1] for k in range(K))
+    max_m = policy.draws(max(env.schedule[k] - env.schedule[k + 1] for k in range(K)))
     R = torch.zeros(K, B, device=device)
     V = torch.zeros(K, B, device=device)
     A = torch.zeros(K, B, dtype=torch.bool, device=device)
@@ -69,11 +69,11 @@ def collect_rollout(policy, env, subjects, generator, gamma=1.0, lam=0.95):
         stop_all = torch.zeros(B, dtype=torch.bool, device=device)
         stop_all[rows] = stop
         remove = torch.zeros(B, E, dtype=torch.bool, device=device)
-        remove[rows] = torch.zeros(len(rows), E, dtype=torch.bool, device=device).scatter_(1, order, True)
+        remove[rows] = policy.removal_edges(mask_before, order)
         reward, done = env.step(stop_all, remove)
         R[k, rows], V[k, rows], A[k, rows], D[k, rows] = reward[rows], value, True, done[rows]
         padded = torch.full((len(rows), max_m), -1, dtype=torch.long, device=device)
-        padded[:, :m] = order
+        padded[:, :order.shape[1]] = order
         steps.append((rows, mask_before, torch.full_like(rows, k), stop, padded, logp, value))
 
     adv, ret = compute_gae(R, V, A, D, gamma, lam)
@@ -158,7 +158,7 @@ def run_greedy(policy, env, subjects, batch_size=2048, stop_rule='threshold'):
             stop_all = torch.zeros(B, dtype=torch.bool, device=sub.y.device)
             stop_all[rows] = stop
             remove = torch.zeros(B, E, dtype=torch.bool, device=sub.y.device)
-            remove[rows] = torch.zeros(len(rows), E, dtype=torch.bool, device=sub.y.device).scatter_(1, order, True)
+            remove[rows] = policy.removal_edges(env.mask[rows], order)
             env.step(stop_all, remove)
         for k in keys:
             out[k].append(getattr(env, k).cpu())

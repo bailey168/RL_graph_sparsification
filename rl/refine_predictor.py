@@ -179,6 +179,8 @@ def main():
     if args.round < 1:
         parser.error("--round must be >= 1 (round 0 is the plain predictor + agent)")
     cfg, fc_types, tests = load_cli_config(args)
+    if (cfg['rl'].get('action') or 'edges') != 'edges':
+        parser.error("Refinement rounds are for the edge action only (rl.action: edges)")
     device = get_device()
     failed = False
     for test in tests:

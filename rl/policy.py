@@ -31,6 +31,12 @@ a choice. The STOP logit is forced to -FORCE before step s and +FORCE at s (no g
 exactly s steps and keeps the schedule level s; only which edges is learned. The forced logit makes sampling, the
 log-prob (STOP terms are exactly 0), the entropy (H(STOP) = 0) and both greedy rules exact without separate code paths;
 the removal entropy is dropped at the forced STOP state, where no removal is possible.
+Node action (action='nodes', rl.action, 2026-12-12): each step removes ONE node instead of m edges: every edge the node
+still has is dropped and the node stays in the graph, isolated (rl/masking.py node_schedule). The trunks are unchanged;
+a node head (MLP of [h_i, context]) gives one removal logit per node, NEG at nodes already isolated (degree 0 in the
+mask), and one node is drawn from the softmax (the same Plackett–Luce code with m = 1; `order` holds the node index).
+removal_edges() turns either action into the (B, E) edges to drop, so the env, rollouts and greedy episodes only see
+edge masks. The removal entropy is normalised by log(#live nodes).
 """
 import math
 
@@ -42,7 +48,7 @@ from torch_geometric.nn import GATv2Conv
 from torch_geometric.nn.aggr import AttentionalAggregation
 
 from common.graphs import dense_gcn_adj
-from rl.masking import masked_batch
+from rl.masking import ACTIONS, alive_nodes, masked_batch, node_incident_edges
 
 NEG = -1e9   # logit for edges that cannot be removed (finite, so no NaN gradients)
 FORCE = 1e9  # |STOP logit| when STOP is forced (fixed keep): sigmoid gives exactly 0 or 1, logsigmoid exactly 0
@@ -181,13 +187,20 @@ def sample_removal(logits, m, greedy=False, generator=None):
 
 class ActorCritic(nn.Module):
     def __init__(self, policy_cfg, num_nodes, demo_dim, edge_list, n_steps, edge_scaler=None, fixed_stop_step=None,
-                 self_loop_weight=1.0):
+                 self_loop_weight=1.0, action='edges'):
         """edge_scaler: (mean_, scale_) of the train-fitted per-edge scaler (needed for 'sign' and 'abs').
         self_loop_weight: graph.self_loop_weight, for the GCN trunk.
         fixed_stop_step: None = the agent learns when to STOP; s in 1..n_steps-1 = every episode stops after exactly s
-        removal steps (rl.fixed_keep)."""
+        removal steps (rl.fixed_keep).
+        action: 'edges' (remove m edges a step) or 'nodes' (isolate one node a step), see the module docstring."""
         super().__init__()
         c = policy_cfg
+        if action not in ACTIONS:
+            raise ValueError(f"action must be one of {ACTIONS}, got {action!r}")
+        if action == 'nodes' and fixed_stop_step is not None:
+            raise ValueError("fixed keep is for the edge action only")
+        self.action = action
+        self.num_nodes = num_nodes
         self.n_steps = n_steps
         if fixed_stop_step is not None and not 0 < int(fixed_stop_step) < n_steps:
             raise ValueError(f"fixed_stop_step must be in 1..{n_steps - 1}, got {fixed_stop_step}")
@@ -216,7 +229,10 @@ class ActorCritic(nn.Module):
                                   c['heads'], c['gnn_num_layers'], edge_dim=n_feat)
         self.actor, self.critic = trunk(), trunk()
         H, ctx = c['hidden_channels'], self.actor.context_dim
-        self.edge_head = mlp(2 * H + n_feat + ctx, c['mlp_hidden'], layers=3)
+        if action == 'nodes':
+            self.node_head = mlp(H + ctx, c['mlp_hidden'], layers=3)
+        else:
+            self.edge_head = mlp(2 * H + n_feat + ctx, c['mlp_hidden'], layers=3)
         self.stop_head = mlp(H + ctx, c['mlp_hidden'])
         self.value_head = mlp(H + ctx, c['mlp_hidden'])
         p0 = c['init_stop_prob']
@@ -250,17 +266,42 @@ class ActorCritic(nn.Module):
             return None
         return self._steps(t, B, device) >= self.fixed_stop_step
 
+    def kept_items(self, mask):
+        """(B, items) bool: what the next removal can draw from, kept edges (edges) or live nodes (nodes)."""
+        if self.action == 'nodes':
+            return alive_nodes(mask, self.edge_list, self.num_nodes)
+        return mask
+
+    def draws(self, m):
+        """Items drawn per removal step: the m edges of the step, or one node."""
+        return 1 if self.action == 'nodes' else m
+
+    def removal_edges(self, mask, order):
+        """(B, E) bool edges an action drops: the drawn edges (order (B, m)), or every kept edge of the drawn node
+        (order (B, 1)). -1 entries (padding) are ignored."""
+        if self.action == 'nodes':
+            return node_incident_edges(mask, order[:, 0], self.edge_list) & (order[:, :1] >= 0)
+        valid = order >= 0
+        drop = torch.zeros_like(mask).scatter_(1, order.clamp(min=0), valid)
+        return drop & mask
+
     def policy_logits(self, edge_vals, mask, t, demo):
-        """(removal logits (B, E) with NEG at removed edges, STOP logit (B,)).
+        """(removal logits (B, E) with NEG at removed edges, or (B, N) with NEG at isolated nodes for the node action,
+        STOP logit (B,)).
 
         edge_vals: z-scored FC (B, E), or precomputed edge features (B, E, F)."""
         B = mask.shape[0]
         feats = self.edge_inputs(edge_vals)
         h, g, context = self.actor(feats, mask, self._t_frac(t, B, mask.device), demo, self.edge_list)
-        b, e = mask.nonzero(as_tuple=True)
-        hi, hj = h[b, self.edge_list[e, 0]], h[b, self.edge_list[e, 1]]
-        scores = self.edge_head(torch.cat([hi + hj, hi * hj, feats[b, e], context[b]], dim=1)).squeeze(1)
-        logits = feats.new_full(mask.shape, NEG).index_put((b, e), scores)
+        if self.action == 'nodes':
+            ctx = context.unsqueeze(1).expand(-1, h.shape[1], -1)
+            scores = self.node_head(torch.cat([h, ctx], dim=2)).squeeze(2)                    # (B, N)
+            logits = scores.masked_fill(~self.kept_items(mask), NEG)
+        else:
+            b, e = mask.nonzero(as_tuple=True)
+            hi, hj = h[b, self.edge_list[e, 0]], h[b, self.edge_list[e, 1]]
+            scores = self.edge_head(torch.cat([hi + hj, hi * hj, feats[b, e], context[b]], dim=1)).squeeze(1)
+            logits = feats.new_full(mask.shape, NEG).index_put((b, e), scores)
         forced = self._forced_stop(t, B, mask.device)
         if forced is not None:
             stop_logit = torch.where(forced, feats.new_tensor(FORCE), feats.new_tensor(-FORCE))
@@ -288,7 +329,7 @@ class ActorCritic(nn.Module):
         else:
             u = torch.rand(stop_logit.shape, generator=generator, device=stop_logit.device)
             stop = u < torch.sigmoid(stop_logit)
-        order = sample_removal(logits, m, greedy, generator)
+        order = sample_removal(logits, self.draws(m), greedy, generator)
         logp = self._log_prob(logits, stop_logit, mask, stop, order)
         value = self.value(edge_vals, mask, t, demo) if with_value else None
         return stop, order, logp, value
@@ -303,14 +344,15 @@ class ActorCritic(nn.Module):
         if stop_rule not in GREEDY_STOP_RULES:
             raise ValueError(f"Unknown greedy stop rule {stop_rule!r} (expected one of {GREEDY_STOP_RULES})")
         logits, stop_logit = self.policy_logits(edge_vals, mask, t, demo)
-        order = sample_removal(logits, m, greedy=True)
+        order = sample_removal(logits, self.draws(m), greedy=True)
         log_surv = log_surv + F.logsigmoid(-stop_logit)
         stop = stop_logit >= 0 if stop_rule == 'threshold' else log_surv <= math.log(0.5)
         return stop, order, log_surv
 
     def _log_prob(self, logits, stop_logit, mask, stop, order):
-        forced = (order >= 0).sum(1) >= mask.sum(1)   # removing every kept edge: no choice
-        logp_remove = torch.where(forced, torch.zeros_like(stop_logit), removal_log_prob(logits, order, mask))
+        kept = self.kept_items(mask)
+        forced = (order >= 0).sum(1) >= kept.sum(1)   # removing every kept edge: no choice
+        logp_remove = torch.where(forced, torch.zeros_like(stop_logit), removal_log_prob(logits, order, kept))
         return torch.where(stop, F.logsigmoid(stop_logit), F.logsigmoid(-stop_logit) + logp_remove)
 
     def evaluate_actions(self, edge_vals, mask, t, demo, stop, order):
@@ -320,10 +362,11 @@ class ActorCritic(nn.Module):
         """
         logits, stop_logit = self.policy_logits(edge_vals, mask, t, demo)
         logp = self._log_prob(logits, stop_logit, mask, stop, order)
-        forced = (order >= 0).sum(1) >= mask.sum(1)
+        kept = self.kept_items(mask)
+        forced = (order >= 0).sum(1) >= kept.sum(1)
         stop_forced = self._forced_stop(t, mask.shape[0], mask.device)
         if stop_forced is not None:   # fixed keep: no removal choice at the forced STOP state
             forced = forced | stop_forced
         entropy = bernoulli_entropy(stop_logit) + torch.where(forced, torch.zeros_like(stop_logit),
-                                                              removal_entropy(logits, mask))
+                                                              removal_entropy(logits, kept))
         return logp, entropy, self.value(edge_vals, mask, t, demo)

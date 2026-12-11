@@ -23,6 +23,90 @@ def removal_schedule(num_edges, n_steps=20):
     return [max(1, (n_steps - t) * num_edges // n_steps) if t < n_steps else 0 for t in range(n_steps + 1)]
 
 
+ACTIONS = ('edges', 'nodes')
+
+
+def node_schedule(num_nodes):
+    """Node action (rl.action: nodes, 2026-12-12): kept-edge counts k_0..k_{N-1} of a complete graph after t node
+    removals, k_t = C(N - t, 2). Removing a node removes every edge it still has (the node stays, isolated), so after
+    t removals every subject keeps the same C(N - t, 2) edges' worth: k_{N-1} = 0, n_steps = N - 1."""
+    return [(num_nodes - t) * (num_nodes - t - 1) // 2 for t in range(num_nodes)]
+
+
+def check_complete(num_edges, num_nodes):
+    if num_edges != num_nodes * (num_nodes - 1) // 2:
+        raise ValueError(f"rl.action: nodes needs the complete graph: {num_edges} edges for {num_nodes} nodes "
+                         f"(expected {num_nodes * (num_nodes - 1) // 2})")
+
+
+def action_schedule(action, num_edges, num_nodes, n_steps):
+    """Kept-edge counts per step for rl.action: 'edges' (removal_schedule, 1/n_steps of the edges a step) or 'nodes'
+    (node_schedule; n_steps must be num_nodes - 1)."""
+    if action == 'edges':
+        return removal_schedule(num_edges, n_steps)
+    if action != 'nodes':
+        raise ValueError(f"rl.action must be one of {ACTIONS}, got {action!r}")
+    check_complete(num_edges, num_nodes)
+    if n_steps != num_nodes - 1:
+        raise ValueError(f"rl.action: nodes needs rl.n_steps = num_nodes - 1 = {num_nodes - 1}, got {n_steps}")
+    return node_schedule(num_nodes)
+
+
+def node_degrees(mask, edge_list, num_nodes):
+    """(B, N) number of kept edges per node. mask (B, E) bool, edge_list (E, 2) on the same device."""
+    m = mask.to(torch.float32)
+    deg = torch.zeros(mask.shape[0], num_nodes, device=mask.device)
+    return deg.index_add(1, edge_list[:, 0], m).index_add(1, edge_list[:, 1], m)
+
+
+def alive_nodes(mask, edge_list, num_nodes):
+    """(B, N) bool: nodes with at least one kept edge (the nodes a node action can still remove)."""
+    return node_degrees(mask, edge_list, num_nodes) > 0
+
+
+def node_incident_edges(mask, nodes, edge_list):
+    """(B, E) bool: the kept edges touching nodes[b] (B,), i.e. the edges a node removal drops."""
+    nodes = nodes.view(-1, 1)
+    return mask & ((edge_list[:, 0].view(1, -1) == nodes) | (edge_list[:, 1].view(1, -1) == nodes))
+
+
+def edge_mask_from_alive(alive, edge_list):
+    """(n, E) bool edge masks keeping the edges whose two endpoints are both alive. alive (n, N) bool."""
+    return alive[:, edge_list[:, 0]] & alive[:, edge_list[:, 1]]
+
+
+def node_masks_for_counts(removed, edge_list, num_nodes, generator=None):
+    """(n, E) bool masks with removed[i] random nodes isolated in row i (removed: (n,) long, on CPU). CPU output."""
+    ranks = torch.rand(len(removed), num_nodes, generator=generator).argsort(dim=1).argsort(dim=1)
+    return edge_mask_from_alive(ranks >= removed.view(-1, 1), edge_list.cpu())
+
+
+def random_node_masks(n, edge_list, num_nodes, generator=None):
+    """Node mask augmentation: per row, a number of removed nodes uniform over 0..N-1 (the node_schedule levels),
+    then random nodes."""
+    return node_masks_for_counts(torch.randint(0, num_nodes, (n,), generator=generator), edge_list, num_nodes,
+                                 generator)
+
+
+def stratified_node_masks(n, edge_list, num_nodes, generator=None):
+    """Fixed evaluation masks: the N node levels (0..N-1 nodes removed) balanced across rows, random nodes."""
+    levels = (torch.arange(n) % num_nodes)[torch.randperm(n, generator=generator)]
+    return node_masks_for_counts(levels, edge_list, num_nodes, generator)
+
+
+def random_action_masks(n, action, edge_list, num_nodes, n_steps, generator=None):
+    """Random masks of the action's kind: random_masks (edges) or random_node_masks (nodes)."""
+    if action == 'nodes':
+        return random_node_masks(n, edge_list, num_nodes, generator)
+    return random_masks(n, edge_list.shape[0], n_steps, generator)
+
+
+def stratified_action_masks(n, action, edge_list, num_nodes, n_steps, generator=None):
+    if action == 'nodes':
+        return stratified_node_masks(n, edge_list, num_nodes, generator)
+    return stratified_masks(n, edge_list.shape[0], n_steps, generator)
+
+
 def masks_for_counts(counts, num_edges, generator=None):
     """(n, E) bool masks keeping counts[i] edges of row i, chosen uniformly at random. counts: (n,) long, on CPU."""
     scores = torch.rand(len(counts), num_edges, generator=generator)
@@ -136,10 +220,12 @@ class MaskedLoader:
     random_rows (2026-12-10, refinement): optional (n,) bool with fixed masks: those rows get a fresh random mask every
     batch, the others keep their fixed mask (half agent masks, half mask augmentation).
     graph_format / self_loop_weight: see masked_batch ('edge_attr' for GATv2, 'gcn_norm' for the GCN).
+    action (2026-12-12): the kind of random mask, 'edges' (random_masks) or 'nodes' (random_node_masks).
     """
 
     def __init__(self, data, edge_list, num_nodes, batch_size, shuffle=False, generator=None, masks=None,
-                 n_steps=20, mask_generator=None, random_rows=None, graph_format='edge_attr', self_loop_weight=1.0):
+                 n_steps=20, mask_generator=None, random_rows=None, graph_format='edge_attr', self_loop_weight=1.0,
+                 action='edges'):
         self.dataset = data
         self.edge_list = edge_list
         self.num_nodes = num_nodes
@@ -155,6 +241,10 @@ class MaskedLoader:
         self.random_rows = None if random_rows is None else random_rows.to(data.y.device)
         self.graph_format = graph_format
         self.self_loop_weight = self_loop_weight
+        self.action = action
+
+    def _random(self, n):
+        return random_action_masks(n, self.action, self.edge_list, self.num_nodes, self.n_steps, self.mask_generator)
 
     def __len__(self):
         return (len(self.dataset) + self.batch_size - 1) // self.batch_size
@@ -166,15 +256,14 @@ class MaskedLoader:
         for start in range(0, n, self.batch_size):
             idx = order[start:start + self.batch_size].to(device)
             if self.masks is None:
-                mask = random_masks(len(idx), self.num_edges, self.n_steps, self.mask_generator).to(device)
+                mask = self._random(len(idx)).to(device)
             else:
                 mask = self.masks[idx]
                 if self.random_rows is not None:
                     redraw = self.random_rows[idx]
                     if redraw.any():
                         mask = mask.clone()
-                        mask[redraw] = random_masks(int(redraw.sum()), self.num_edges, self.n_steps,
-                                                    self.mask_generator).to(device)
+                        mask[redraw] = self._random(int(redraw.sum())).to(device)
             d = self.dataset
             yield masked_batch(d.edge_vals[idx], mask, self.edge_list, self.num_nodes, d.demo[idx], d.y[idx],
                                d.eid[idx], self.graph_format, self.self_loop_weight)

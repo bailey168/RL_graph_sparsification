@@ -18,7 +18,7 @@ import torch
 from common.config import load_config
 from common.data import (SPLITS, extract_arrays, graph_edge_features, load_subject_table, make_split,
                          node_stats_enabled, prepare_splits)
-from rl.masking import SubjectTensors
+from rl.masking import ACTIONS, SubjectTensors
 from rl.policy import GREEDY_STOP_RULES
 
 RL_SPLITS = SPLITS + ('train_pred', 'train_agent')
@@ -65,6 +65,13 @@ def load_cli_config(args):
     if graph_edge_features(cfg) != ['z']:
         raise NotImplementedError("graph.edge_features other than [z] are top-K only for now: the RL predictor and "
                                   "final GNN use the z-scored edge value (the policy has rl.policy.edge_features)")
+    action = rl_action(cfg['rl'])
+    if action == 'nodes':
+        if cfg['rl'].get('fixed_keep') is not None:
+            raise ValueError("rl.fixed_keep is for the edge action only (rl.action: edges)")
+        if cfg['rl'].get('predictor_variant') not in (None, '') or cfg['rl'].get('init_agent_variant') not in (None, ''):
+            raise ValueError("Refinement rounds (rl.predictor_variant / rl.init_agent_variant) are for the edge action "
+                             "only (rl.action: edges)")
     fc_types = args.fc or cfg['sweep'].get('fc') or list(cfg['fc_types'])
     tests = args.tests or cfg['sweep'].get('tests') or list(cfg['tests'])
     return cfg, fc_types, tests
@@ -132,6 +139,15 @@ def init_agent_dir(cfg, fc_type, test):
     return stage_dir(cfg, fc_type, test, 'agent', sparsity_lambda(cfg), named_variant(value, 'init_agent_variant'))
 
 
+def rl_action(rl_cfg):
+    """rl.action (2026-12-12): 'edges' (default; each step removes 1/n_steps of the original edges) or 'nodes' (each
+    step isolates one node: every edge it still has is removed; rl/masking.py node_schedule)."""
+    action = rl_cfg.get('action') or 'edges'
+    if action not in ACTIONS:
+        raise ValueError(f"rl.action must be one of {ACTIONS}, got {action!r}")
+    return action
+
+
 def greedy_stop_rule(rl_cfg):
     """rl.greedy_stop: 'threshold' (default, v1-v4) or 'median' (rl/policy.py ActorCritic.greedy_action)."""
     rule = rl_cfg.get('greedy_stop') or 'threshold'
@@ -145,6 +161,8 @@ def fixed_stop_step(rl_cfg):
     keep = rl_cfg.get('fixed_keep')
     if keep is None:
         return None
+    if rl_action(rl_cfg) != 'edges':
+        raise ValueError("rl.fixed_keep is for the edge action only (rl.action: edges)")
     n = rl_cfg['n_steps']
     s = round((1 - float(keep)) * n)
     if abs((1 - float(keep)) * n - s) > 1e-6 or not 0 < s < n:

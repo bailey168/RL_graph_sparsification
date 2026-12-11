@@ -354,8 +354,13 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
   382 fast tests + slow pass
 - [x] Ran `jobs/batch_2026-12-10.sh` (results pulled 2026-12-10, commit 322346d). See "Results (2026-12-10): RL v6"
 - [x] Extra final-GNN seeds code + `jobs/batch_2026-12-11.sh` (2026-12-11)
-- [ ] Run `jobs/batch_2026-12-11.sh` on the cluster (2 extra seeds × 12 final GNNs, 3 lanes, ~1–1.3 h)
-- [ ] Later batch (user): top-K GCN res with 5 training seeds on the RL split (split seed 0)
+- [x] Ran `jobs/batch_2026-12-11.sh` (results pulled 2026-12-11, commit 2d323c6). See "Results (2026-12-11)"
+- [x] Batch 2026-12-12 code (2026-12-11): node action (`rl.action: nodes`, `configs/rl_v6_nodes.yaml`), fixed keep with
+  the GCN trunk + PPO seeds, per-seed epochs, `ppo_seeds_*` / `fixed_keep_vs_topk_*` tables,
+  `jobs/batch_2026-12-12.sh`. 443 fast tests + slow pass. See "Change (2026-12-11): batch 2026-12-12"
+- [ ] Run `jobs/batch_2026-12-12.sh` on the cluster (2 lanes, ~7–8.5 h)
+- [ ] Later batch (user): top-K GCN res with 5 training seeds on the RL split (split seed 0); needed as the matched
+  reference of `fixed_keep_vs_topk_*` (it has 1 seed on the RL split now)
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -1189,4 +1194,75 @@ Why: seed noise (~0.005–0.008 test R²) is as large as the round-to-round chan
   rerun skip, rl.seed refused, paired Δ in `refine_*.csv`, export guard).
 ```bash
 bash jobs/batch_2026-12-11.sh 2>&1 | tee ../batch_2026-12-11.out
+```
+
+## Results (2026-12-11): extra final-GNN seeds (`code_outputs/rl_ppo_v6`, 3 final-GNN seeds per run)
+Final GNN test R² (mean ± SD over 3 training seeds) and the round-to-round change paired by seed:
+- λ 0.04: r0 0.102 ± 0.003, r1 0.099 ± 0.002, r2 0.101 ± 0.003 (Δ −0.003 ± 0.005, then +0.001 ± 0.002).
+- λ 0.06: r0 0.097 ± 0.002, r1 0.089 ± 0.002, r2 0.086 ± 0.002 (Δ −0.008 ± 0.001, then −0.003 ± 0.003).
+- λ 0.08: r0 0.078 ± 0.002, r1 0.081 ± 0.003, r2 0.085 ± 0.001 (Δ +0.003 ± 0.002, then +0.004 ± 0.004).
+- Round 0 only: λ 0.05 0.098 ± 0.002, λ 0.07 0.088 ± 0.002, λ 0.10 0.054 ± 0.002.
+
+**Refinement does not help**: no change at λ 0.04, worse at λ 0.06, and the λ 0.08 gain starts from a weak round 0 and
+stays below λ 0.04. Refinement rounds stop here.
+
+**Epochs**: the λ 0.04 r0 seed-0 final GNN ran to the 300-epoch cap (best 264), but the cap is the end of the cosine
+schedule (lr ≈ 1e-7). Val loss was flat from ~epoch 240, and epochs 200 → 300 gained 0.0014 val loss, below the
+final-seed SD. Its agent stopped on patience (best iteration 170 of 270; val objective flat from iteration 40), and the
+predictor early-stopped (epoch 291). No longer training needed. Seeds 1 and 2 epochs were not exported; added below.
+
+## Change (2026-12-11): batch 2026-12-12 (user decisions)
+**A. λ 0.04 with 3 PPO seeds × 3 final-GNN seeds.** Existing switches: `rl.ppo.seed=k rl.variant=s{k}`
+(`lam0.04_s1`, `lam0.04_s2`; seed 0 = `lam0.04`), then `final_gnn.py --extra-seeds 1 2`. The split, halves and
+predictor stay on rl.seed 0.
+
+**B. Fixed keep 0.2 / 0.4 / 0.6 / 0.8 × 3 PPO seeds × 3 final-GNN seeds** (user: 3 final seeds, not 1), for a direct
+comparison with top-K. λ 0 (STOP is forced, so the sparsity bonus is a constant). Runs `lam0_keep20`,
+`lam0_keep20-s1`, `lam0_keep20-s2`, …; the STOP warmup is off with fixed keep. The GCN trunk works with fixed keep as is
+(new end-to-end test).
+
+**C. Node action** (`rl.action: nodes`, `configs/rl_v6_nodes.yaml`, output `rl_ppo_v6_nodes`). User decisions:
+- A step **isolates one node**: every edge it still has is removed and the node stays in the graph with its ID
+  embedding, so everything downstream still works on edge masks. FC55 is complete, so after t steps every subject keeps
+  C(55 − t, 2) edges (`node_schedule`, 54 steps; step t removes 54 − t edges).
+- **Own reward predictor**, trained on half A with **random node removal** (0..54 random nodes isolated, uniform over the
+  node levels; val/test stratified the same way). `r2_by_level.csv` has `random_node` and `topk` rows per node level.
+- **λ 0.02 / 0.04 / 0.06**, sparsity bonus still per edge removed (λ·edges/E). 1 PPO seed, 1 final-GNN seed.
+- `rl.policy.init_stop_prob: 0.025` (edge agents 0.05 over 20 steps), so the STOP-warmup rollouts reach keep ≤ 0.2 (30
+  node steps) about as often as edge rollouts (16 steps): 0.975^30 ≈ 0.95^16 ≈ 0.44.
+- Policy: same trunk; a node head MLP on [h_i, context] gives one logit per node (NEG at isolated nodes); one node is drawn
+  per step (the Plackett–Luce code with m = 1); `removal_edges()` turns either action into the edges to drop.
+  `rl.fixed_keep` and refinement rounds are refused with nodes; an agent is only loaded under a config with the same
+  action.
+- Diagnostic: node baselines `weak_node_first` (lowest strength Σ|raw FC| first) and `random_node` next to the edge
+  rules at the same edge counts; `spearman_node_removal_vs_strength` in `topk_similarity_*`.
+- Toy check (tests/test_rl_nodes.py): with a STOP warmup the node agent isolates the 4 noise nodes and stops on the
+  signal triangle; without one, STOP collapses to "never" while the remover is still random, and it isolates every node.
+
+**Summaries.**
+- `final/metrics.json` gains `best_epoch_seed{s}` / `epochs_run_seed{s}`; `rl_results.csv` gains `hit_max_epochs` and
+  `n_seeds_hit_max_epochs`.
+- `ppo_seeds_{FC}_{TEST}.csv`: runs grouped across PPO seeds (variant `s{k}` / `-s{k}`); final R² mean ± SD over PPO
+  seeds (each = its final-seed mean) and the mean within-PPO-seed SD.
+- `fixed_keep_vs_topk_{FC}_{TEST}.csv`: per keep level, RL vs top-K on the RL split and over all splits, the
+  difference, the masks' similarity to top-K (`topk_similarity_*`, greedy scope, val) and the predictor-level R² minus
+  weakest-|FC|-first (`fixed_keep_*`), all mean ± SD over PPO seeds.
+- `rl_vs_topk_*` shows one point per run group (mean ± SD over PPO seeds).
+- Keep levels are read from the masks, not the edge schedule.
+
+**`jobs/batch_2026-12-12.sh`** (2 lanes):
+- **Smoke run** (~10 min, scratch copies). It covers the fixed-keep agent with a PPO seed and its final GNN with 1 extra
+  seed, the node predictor, agent and final GNN, and diagnose + summarize for both.
+- **2 lanes on a shared job queue** (mkdir lock, no `flock` needed), longest first:
+  - Order: s1, s2, node λ 0.02/0.04/0.06, keep × PPO seed (agent + final seed 0), then the 12 fixed-keep extra-seed jobs.
+  - Lane A first trains the node predictor. Node jobs call it under a lock, so it is never trained twice.
+- **Completion pass**, then diagnose (both dirs in parallel), the summaries and the participant check.
+- **Dry-run tested** with a stub interpreter: a transient failure is completed, a persistent one lands in `FAILED.txt`,
+  a killed lane's queue is taken by the other lane and its interrupted job is finished by the completion pass, and the
+  predictor is trained once (the other lane waited on the lock).
+
+**Estimate** ~770 GPU-min: A ~85, B ~520 (12 agents ~115 + 36 final GNNs ~405), C ~120, smoke/diagnose/summary ~45.
+That is **~7–8.5 h** with 2 lanes on one GPU.
+```bash
+bash jobs/batch_2026-12-12.sh 2>&1 | tee ../batch_2026-12-12.out
 ```

@@ -37,6 +37,11 @@ Writes to {output_dir}/summary/ (then the aggregate-only export into the repo, c
                                       removal order); auc_drop = auc − auc_permuted (> 0: the agent uses the feature);
                                       p_stop0 = mean P(STOP) on the full graph, intact vs permuted
 
+Node action (rl.action: nodes, 2026-12-12; every agent in the output dir has the config's action): the forced path is
+the agent's node removal (one node isolated a step, N - 1 levels), and two node baselines join the edge ones at the same
+edge counts: weak_node_first (isolate the nodes with the lowest strength Σ_j |raw FC_ij| first, per subject) and
+random_node. topk_similarity_* gains spearman_node_removal_vs_strength (> 0: weak nodes go first).
+
 Uses the shared reward predictor and the saved agents only (no training): minutes on a GPU.
 
 Example:
@@ -61,17 +66,35 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.export_results import auto_export
 from rl.env import PruningEnv
-from rl.masking import removal_schedule, topk_masks
+from rl.masking import action_schedule, alive_nodes, edge_mask_from_alive, topk_masks
 from rl.policy import GREEDY_STOP_RULES
 from rl.ppo import greedy_metrics, run_greedy
 from rl.predictor import raw_fc_magnitude
 from rl.similarity import keep_topk_by, level_row, removal_rank_corr
-from rl.setup import agent_runs, base_parser, get_device, load_cli_config, load_rl_data, run_tag, stage_dir
+from rl.setup import (agent_runs, base_parser, get_device, load_cli_config, load_rl_data, rl_action, run_tag,
+                      stage_dir)
 from rl.study import original_scale_metrics, predict_masked
 from rl.train_agent import load_agent, load_frozen_predictor
 from topk.run_sweep import free_memory
 
 BASELINES = ('weak_fc_first', 'random')
+NODE_BASELINES = ('weak_node_first', 'random_node')
+
+
+def baselines(action):
+    """Fixed removal orders compared with the agents: edge rules, plus node rules for the node action."""
+    return BASELINES + NODE_BASELINES if action == 'nodes' else BASELINES
+
+
+def schedule_of(cfg, data):
+    return action_schedule(rl_action(cfg['rl']), data.num_edges, data.num_nodes, cfg['rl']['n_steps'])
+
+
+def node_strength(subjects, data):
+    """(n, N) Σ_j |raw FC_ij| per node: the node analogue of |FC| (weak_node_first isolates the weakest first)."""
+    absfc = raw_fc_magnitude(subjects, data.preprocessors['edge'])
+    strength = torch.zeros(absfc.shape[0], data.num_nodes, device=absfc.device, dtype=absfc.dtype)
+    return strength.index_add(1, data.edge_list[:, 0], absfc).index_add(1, data.edge_list[:, 1], absfc)
 SPLIT_NAMES = ('val', 'test')
 
 
@@ -92,13 +115,24 @@ def agent_masks(policy, subjects, schedule, batch_size, edge_inputs=None):
             sl = slice(start, start + batch_size)
             logits, stop_logit = policy.policy_logits(vals[sl], masks[sl], t, subjects.demo[sl])
             stops.append(torch.sigmoid(stop_logit))
-            masks[sl] = masks[sl].scatter(1, logits.topk(m, dim=1).indices, False)
+            order = logits.topk(policy.draws(m), dim=1).indices
+            masks[sl] = masks[sl] & ~policy.removal_edges(masks[sl], order)
         p_stop.append(torch.cat(stops).mean().item())
         yield t + 1, masks, p_stop
 
 
 def baseline_masks(order, subjects, data, schedule, generator):
-    """Nested masks of a fixed rule: (level, mask) for levels 0..n."""
+    """Nested masks of a fixed rule: (level, mask) for levels 0..n. Edge rules keep the schedule's k top-scoring
+    edges; node rules (node action: level t = t nodes isolated) isolate the t lowest-scoring nodes."""
+    if order in NODE_BASELINES:
+        if order == 'weak_node_first':
+            scores = node_strength(subjects, data)
+        else:
+            scores = torch.rand(len(subjects), data.num_nodes, generator=generator).to(subjects.y.device)
+        ranks = scores.argsort(dim=1).argsort(dim=1)   # 0 = weakest
+        for level in range(len(schedule)):
+            yield level, edge_mask_from_alive(ranks >= level, data.edge_list), None
+        return
     if order == 'weak_fc_first':
         scores = raw_fc_magnitude(subjects, data.preprocessors['edge'])
     else:
@@ -135,8 +169,8 @@ def agent_stop_rule(agent_dir):
 def removal_quality(cfg, fc_type, test, data, predictor, runs, device):
     """Rows of removal_quality_*.csv for every split and order, the agents' greedy val/test metrics under every greedy
     STOP rule ({(run, split, rule): metrics}) and each run's fixed keep level ({run: level or None})."""
-    n_steps = cfg['rl']['n_steps']
-    schedule = removal_schedule(data.num_edges, n_steps)
+    n_steps, action = cfg['rl']['n_steps'], rl_action(cfg['rl'])
+    schedule = schedule_of(cfg, data)
     batch_size = cfg['rl']['ppo']['eval_batch_size']
     y_pre = data.preprocessors['y']
     base = {'fc': fc_type, 'test': test}
@@ -145,14 +179,14 @@ def removal_quality(cfg, fc_type, test, data, predictor, runs, device):
         for split in SPLIT_NAMES:
             subjects = data.sets[split]
             generator = torch.Generator().manual_seed(cfg['rl']['seed'] + 5)
-            for order in BASELINES:
+            for order in baselines(action):
                 keys = {**base, 'split': split, 'order': order, 'run': '', 'sparsity_lambda': np.nan, 'variant': ''}
                 rows += score_path(baseline_masks(order, subjects, data, schedule, generator), predictor, subjects,
                                    data, y_pre, keys)
         for lam, variant in runs:
             agent_dir = stage_dir(cfg, fc_type, test, 'agent', lam, variant)
             policy = load_agent(cfg, data, agent_dir, device)
-            env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
+            env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam, action=action)
             tag = run_tag(lam, variant)
             fixed_levels[tag] = policy.fixed_stop_step
             for split in SPLIT_NAMES:
@@ -220,7 +254,7 @@ def path_summary(policy, predictor, subjects, data, schedule, batch_size, edge_i
 def feature_importance(cfg, fc_type, test, data, predictor, runs, device):
     """Rows of feature_importance_*.csv: per agent run and policy edge feature, the val forced-path AUC and P(STOP)
     at step 0 with that feature permuted across edges within each subject (one seeded permutation per subject)."""
-    schedule = removal_schedule(data.num_edges, cfg['rl']['n_steps'])
+    schedule = schedule_of(cfg, data)
     batch_size = cfg['rl']['ppo']['eval_batch_size']
     subjects = data.sets['val']
     rows = []
@@ -264,8 +298,8 @@ def similarity_refs(absfc, absz, shared_scores, k):
 
 def topk_similarity(cfg, fc_type, test, data, predictor, runs, device):
     """Rows of topk_similarity_*.csv (see the module docstring and rl/similarity.py)."""
-    n_steps = cfg['rl']['n_steps']
-    schedule = removal_schedule(data.num_edges, n_steps)
+    n_steps, action = cfg['rl']['n_steps'], rl_action(cfg['rl'])
+    schedule = schedule_of(cfg, data)
     batch_size = cfg['rl']['ppo']['eval_batch_size']
     edge_pre = data.preprocessors['edge']
     shared_scores = population_edge_scores(data.sets['train_agent'], edge_pre)
@@ -290,17 +324,21 @@ def topk_similarity(cfg, fc_type, test, data, predictor, runs, device):
             agent_dir = stage_dir(cfg, fc_type, test, 'agent', lam, variant)
             policy = load_agent(cfg, data, agent_dir, device)
             rule = agent_stop_rule(agent_dir)
-            env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
+            env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam, action=action)
             keys = {**base, 'run': run_tag(lam, variant), 'sparsity_lambda': lam, 'variant': variant or ''}
             for split in SPLIT_NAMES:
                 subjects, raw, absfc, absz = prepared[split]
                 run_rows = []
                 removal_step = torch.full(raw.shape, n_steps, dtype=torch.long, device=raw.device)
-                prev = None
+                node_step = torch.full((len(subjects), data.num_nodes), n_steps, dtype=torch.long, device=raw.device)
+                prev, prev_alive = None, None
                 for level, masks, _ in agent_masks(policy, subjects, schedule, batch_size):
+                    alive = alive_nodes(masks, data.edge_list, data.num_nodes) if action == 'nodes' else None
                     if prev is not None:
                         removal_step[prev & ~masks] = level - 1
-                    prev = masks.clone()
+                        if alive is not None:
+                            node_step[prev_alive & ~alive] = level - 1
+                    prev, prev_alive = masks.clone(), alive
                     if 0 < level < n_steps:
                         k = int(schedule[level])
                         run_rows.append({**keys, 'split': split, 'scope': 'forced', 'level': level, 'greedy_stop': '',
@@ -313,8 +351,14 @@ def topk_similarity(cfg, fc_type, test, data, predictor, runs, device):
                                  'keep_frac_sd': (k.float() / data.num_edges).std().item(),
                                  **level_row(greedy_mask, similarity_refs(absfc, absz, shared_scores, k), raw,
                                              torch.Generator().manual_seed(cfg['rl']['seed'] + 9))})
+                node_rho = {}
+                if action == 'nodes':
+                    nm, nsd = removal_rank_corr(node_step, node_strength(subjects, data))
+                    node_rho = {'spearman_node_removal_vs_strength_mean': nm,
+                                'spearman_node_removal_vs_strength_sd': nsd}
                 for row in run_rows:
-                    row.update(spearman_removal_vs_absfc_mean=rho_mean, spearman_removal_vs_absfc_sd=rho_sd)
+                    row.update(spearman_removal_vs_absfc_mean=rho_mean, spearman_removal_vs_absfc_sd=rho_sd,
+                               **node_rho)
                 rows += run_rows
             del policy
             free_memory()
@@ -352,6 +396,12 @@ def plot_similarity(sim, title, out_path):
     plt.close(fig)
 
 
+def baseline_orders(quality):
+    """The fixed-rule orders present in a removal_quality table (edge rules, plus node rules for the node action)."""
+    present = set(quality['order'])
+    return tuple(o for o in BASELINES + NODE_BASELINES if o in present)
+
+
 def removal_objective(quality, greedy, runs, rules):
     """Per agent run and order: the single keep level (for everyone) with the lowest val objective MSE − λ·(1 − keep),
     its val/test objective, and the agent's own greedy result (under its own greedy STOP rule, rules[run]), all relative
@@ -360,7 +410,7 @@ def removal_objective(quality, greedy, runs, rules):
     for lam, variant in runs:
         tag = run_tag(lam, variant)
         rule = rules[tag]
-        for order in (f'agent_{tag}',) + BASELINES:
+        for order in (f'agent_{tag}',) + baseline_orders(quality):
             q = {split: quality[(quality['order'] == order) & (quality['split'] == split)].sort_values('level')
                  for split in SPLIT_NAMES}
             if any(len(v) == 0 for v in q.values()):
@@ -387,9 +437,10 @@ def removal_objective(quality, greedy, runs, rules):
 def plot_quality(quality, title, out_path):
     fig, axes = plt.subplots(1, 3, figsize=(17, 4.8))
     agents = [o for o in quality['order'].unique() if o.startswith('agent_')]
-    styles = {'weak_fc_first': ('-', 'black'), 'random': ('--', 'grey')}
+    styles = {'weak_fc_first': ('-', 'black'), 'random': ('--', 'grey'), 'weak_node_first': ('-', 'saddlebrown'),
+              'random_node': ('--', 'tan')}
     for ax, split in zip(axes[:2], SPLIT_NAMES):
-        for order in list(BASELINES) + agents:
+        for order in list(baseline_orders(quality)) + agents:
             q = quality[(quality['order'] == order) & (quality['split'] == split)].sort_values('level')
             if not len(q):
                 continue

@@ -27,17 +27,19 @@ from rl.masking import MaskedLoader, masked_batch
 from topk.run_optuna import read_best_trial, write_best_artifacts
 
 
-def make_masked_loaders(sets, masks, data, batch_size, seed, n_steps, fmt='edge_attr', random_rows=None):
+def make_masked_loaders(sets, masks, data, batch_size, seed, n_steps, fmt='edge_attr', random_rows=None,
+                        action='edges'):
     """Train (shuffled), val and test MaskedLoaders. Seeds everything, so call it right before building the model.
     fmt: the model's graph format (common.models.graph_format: 'edge_attr' GATv2, 'gcn_norm' GCN). random_rows:
-    optional {split: (n,) bool} rows redrawn with random masks every batch (refinement; see MaskedLoader)."""
+    optional {split: (n,) bool} rows redrawn with random masks every batch (refinement; see MaskedLoader). action:
+    the kind of random mask (rl.action: 'edges' random edges, 'nodes' random isolated nodes)."""
     generator = set_deterministic_training(seed)
     mask_generator = torch.Generator().manual_seed(seed + 1)
     random_rows = random_rows or {}
     return {name: MaskedLoader(sets[name], data.edge_list, data.num_nodes, batch_size, shuffle=name == 'train',
                                generator=generator if name == 'train' else None, masks=masks[name],
                                n_steps=n_steps, mask_generator=mask_generator, random_rows=random_rows.get(name),
-                               graph_format=fmt, self_loop_weight=data.self_loop_weight)
+                               graph_format=fmt, self_loop_weight=data.self_loop_weight, action=action)
             for name in ('train', 'val', 'test')}
 
 
@@ -56,7 +58,7 @@ def run_masked_study(cfg, study_dir, label, data, sets, masks, device, n_trials)
 
     def train_trial(trial_cfg, epoch_callback=None):
         loaders = make_masked_loaders(sets, masks, data, trial_cfg['training']['batch_size'], seed, n_steps,
-                                      graph_format(trial_cfg['model']))
+                                      graph_format(trial_cfg['model']), action=cfg['rl'].get('action') or 'edges')
         model = build_model(trial_cfg['model'], data.num_nodes, data.demo_dim)
         return model, fit(model, loaders, trial_cfg['training'], device, y_pre, epoch_callback=epoch_callback)
 
@@ -130,7 +132,8 @@ def run_fixed_training(cfg, out_dir, label, data, sets, masks, device, seed=None
 
     def build(attempt_seed):   # a retry changes initialisation, shuffling and mask draws, not the subjects or masks
         loaders = make_masked_loaders(sets, masks, data, cfg['training']['batch_size'], attempt_seed,
-                                      cfg['rl']['n_steps'], graph_format(cfg['model']))
+                                      cfg['rl']['n_steps'], graph_format(cfg['model']),
+                                      action=cfg['rl'].get('action') or 'edges')
         return build_model(cfg['model'], data.num_nodes, data.demo_dim), loaders
 
     # masks['train'] None = random masks (the predictor); else the agent's masks, which may remove every edge

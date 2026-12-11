@@ -1,0 +1,21 @@
+# RL v6, node action (2026-12-12, user decisions in PLAN.md): each step isolates ONE node (every edge it still has is
+# removed; the node stays in the graph with its ID embedding) instead of removing 5% of the edges. FC55 is complete
+# (1485 edges), so after t node removals every subject keeps C(55 − t, 2) edges: 54 steps (rl/masking.py node_schedule).
+# Everything else is RL v6 (GCN predictor / final GNN / policy trunk, median greedy STOP, STOP warmup).
+#  - Own reward predictor (rl/predictor.py with this config), trained on half A with RANDOM NODE removal (0..54 random
+#    nodes isolated per graph, uniform), so the agent's node-isolated graphs are in its training distribution.
+#  - Sparsity bonus still per edge removed (λ·edges/E), so λ means what it means for the edge agents; λ 0.02 / 0.04 / 0.06.
+#  - init_stop_prob 0.025 (edge agents: 0.05 over 20 steps): during the STOP warmup a rollout then reaches keep <= 0.2
+#    (30 node removals) about as often as an edge rollout does (16 steps): 0.975^30 ≈ 0.95^16 ≈ 0.44.
+#  - Not supported with nodes: rl.fixed_keep and refinement rounds.
+# See jobs/batch_2026-12-12.sh.
+base: rl_v6.yaml
+
+paths:
+  output_dir: /scratch/bng/cartbind/data/RL_outputs/rl_ppo_v6_nodes
+
+rl:
+  action: nodes
+  n_steps: 54             # = num_nodes − 1 for FC55 (checked)
+  policy:
+    init_stop_prob: 0.025

@@ -15,6 +15,8 @@ the split, A/B halves and predictor stay on rl.seed (a second PPO seed measures 
 Greedy STOP rule (rl.greedy_stop, 2026-12-07): 'threshold' (default) or 'median', used by every greedy evaluation here
 (checkpoint and final metrics). Fixed keep (rl.fixed_keep, 2026-12-07): no STOP action, every episode keeps that level;
 the STOP warmup is then off (there is no STOP to freeze).
+Action (rl.action, 2026-12-12): 'edges' (default, 5% of the edges a step) or 'nodes' (isolate one node a step, 54 steps
+on FC55; configs/rl_v6_nodes.yaml). An agent is only loaded under a config with the same action.
 
 Output in {output_dir}/{FC}/{TEST}/lam{λ}[_{rl.variant}]/agent/: log.csv (per iteration, incl. rollout/update seconds), evals.csv (greedy
 evaluations, incl. eval seconds), best.pt (policy), last.pt (resume state), config.yaml, plots/learning_curves.png,
@@ -48,7 +50,7 @@ from rl.policy import ActorCritic
 from rl.ppo import collect_rollout, greedy_metrics, ppo_update, run_greedy
 from rl.predictor import clear_stage
 from rl.setup import (agent_variant, base_parser, fixed_stop_step, get_device, greedy_stop_rule, init_agent_dir,
-                      load_cli_config, load_rl_data, predictor_dir, run_tag, sparsity_lambda, stage_dir)
+                      load_cli_config, load_rl_data, predictor_dir, rl_action, run_tag, sparsity_lambda, stage_dir)
 from rl.study import load_trained_gnn
 from rl.timing import TIMING_FILE, StageTimer
 from topk.run_sweep import append_row, free_memory, write_json
@@ -57,13 +59,13 @@ AGENT_FILES = ('metrics.json', 'best.pt', 'last.pt', 'log.csv', 'evals.csv', TIM
 
 
 def build_policy(cfg, data, device, rl_cfg=None):
-    """ActorCritic for rl_cfg (default cfg['rl']): its policy block, n_steps and fixed keep."""
+    """ActorCritic for rl_cfg (default cfg['rl']): its policy block, n_steps, fixed keep and action (edges | nodes)."""
     rl_cfg = rl_cfg or cfg['rl']
     edge_pre = data.preprocessors.get('edge')
     edge_scaler = (edge_pre.mean_, edge_pre.scale_) if edge_pre is not None else None
     return ActorCritic(rl_cfg['policy'], data.num_nodes, data.demo_dim, data.edge_list, rl_cfg['n_steps'],
                        edge_scaler=edge_scaler, fixed_stop_step=fixed_stop_step(rl_cfg),
-                       self_loop_weight=data.self_loop_weight).to(device)
+                       self_loop_weight=data.self_loop_weight, action=rl_action(rl_cfg)).to(device)
 
 
 def saved_rl_cfg(cfg, agent_dir):
@@ -78,11 +80,16 @@ def saved_rl_cfg(cfg, agent_dir):
             if saved.get(key):
                 rl_cfg[key] = saved[key]
         rl_cfg['fixed_keep'] = saved.get('fixed_keep')
+        rl_cfg['action'] = saved.get('action') or 'edges'   # agents from before 2026-12-12: edges
     return rl_cfg
 
 
 def load_agent(cfg, data, agent_dir, device):
-    policy = build_policy(cfg, data, device, saved_rl_cfg(cfg, agent_dir))
+    rl_cfg = saved_rl_cfg(cfg, agent_dir)
+    if rl_action(rl_cfg) != rl_action(cfg['rl']):
+        raise ValueError(f"{agent_dir}: agent trained with rl.action={rl_action(rl_cfg)}, the config has "
+                         f"rl.action={rl_action(cfg['rl'])}")
+    policy = build_policy(cfg, data, device, rl_cfg)
     policy.load_state_dict(torch.load(os.path.join(agent_dir, 'best.pt'), map_location=device))
     return policy.eval()
 
@@ -178,7 +185,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
     optimizer = torch.optim.Adam(policy.parameters(), lr=ppo_cfg['lr'])
     cpu_gen = torch.Generator().manual_seed(train_seed)
     dev_gen = torch.Generator(device=device).manual_seed(train_seed)
-    env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam)
+    env = PruningEnv(predictor, data, n_steps, sparsity_lambda=lam, action=rl_action(rl_cfg))
     agent_set, val_set = data.sets['train_agent'], data.sets['val']
     n_check = min(len(val_set), len(agent_set))
     check_idx = torch.randperm(len(agent_set), generator=torch.Generator().manual_seed(seed + 4))[:n_check]
@@ -274,7 +281,7 @@ def train_agent(cfg, fc_type, test, data, predictor, agent_dir, device, iteratio
                                           data.sets[name], y_pre, data.num_edges, f'{name}_', lam))
     timer.finish()
     row = {'fc': fc_type, 'test': test, 'stage': 'agent', 'sparsity_lambda': lam, 'variant': agent_variant(cfg),
-           'greedy_stop': stop_rule, 'fixed_keep': rl_cfg.get('fixed_keep'),
+           'greedy_stop': stop_rule, 'fixed_keep': rl_cfg.get('fixed_keep'), 'action': rl_action(rl_cfg),
            'best_iteration': state['best_iteration'], 'iterations_run': state['iteration'],
            'ppo_batch': ppo_cfg['subjects_per_iter'], 'ppo_patience': ppo_cfg['patience'], 'ppo_seed': train_seed,
            'stop_warmup_iters': warmup, 'edge_features': '+'.join(policy.edge_features),
@@ -308,7 +315,7 @@ def main():
             fixed = cfg['rl'].get('fixed_keep')
             print(f"\n=== {fc_type} | {test} | PPO agent | {run_tag(sparsity_lambda(cfg), agent_variant(cfg))} | "
                   f"{cfg['rl']['ppo']['subjects_per_iter']} subjects/iteration, patience "
-                  f"{cfg['rl']['ppo']['patience']}, PPO seed {ppo_seed(cfg)}, STOP warmup "
+                  f"{cfg['rl']['ppo']['patience']}, PPO seed {ppo_seed(cfg)}, action {rl_action(cfg['rl'])}, STOP warmup "
                   f"{stop_warmup_iters(cfg)} iterations, "
                   f"{f'fixed keep {fixed:g} (no STOP)' if fixed is not None else 'greedy STOP ' + greedy_stop_rule(cfg['rl'])}"
                   f" ===")

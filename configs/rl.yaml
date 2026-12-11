@@ -62,6 +62,8 @@ rl:
   seed: 0                 # split (same seed-0 split as top-K Optuna), A/B halves, Optuna, PPO
   agent_frac: 0.5         # fraction of train subjects in half B (agent); half A trains the reward predictor
   n_steps: 20             # each removal step removes 1/n_steps of the ORIGINAL edges (5%)
+  action: edges           # edges | nodes (2026-12-12): 'nodes' isolates one node per step instead (all its edges go,
+                          # the node stays); needs the complete graph and n_steps = num_nodes − 1 (configs/rl_v6_nodes.yaml)
   sparsity_lambda: 0.0    # linear sparsity term: each removal step earns + λ·(edges removed)/E on top of the error
                           # decrease, so an episode earns λ·(1 − keep). λ ≈ the scaled MSE (≈ R²) the agent may give
                           # up to remove every edge. 0 = prediction-only reward (the first run). Planned sweep:
