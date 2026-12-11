@@ -1,0 +1,4 @@
+fc,test,sparsity_lambda,group,fixed_keep,action,n_ppo_seeds,ppo_seeds,runs,n_final_seeds_min,test_keep_frac_mean,test_keep_frac_mean_sd_over_ppo_seeds,predictor_test_r2_mean,final_val_r2_mean,final_val_r2_sd_over_ppo_seeds,final_val_r2_within_ppo_seed_sd,final_test_r2_mean,final_test_r2_sd_over_ppo_seeds,final_test_r2_within_ppo_seed_sd
+FC55,GF,0.02,,,nodes,1,0,lam0.02,1,0.824975311756134,,0.06857454776763916,0.09902095794677734,,,0.09582376480102539,,
+FC55,GF,0.04,,,nodes,1,0,lam0.04,1,0.5155860185623169,,0.0648195743560791,0.08474916219711304,,,0.07806402444839478,,
+FC55,GF,0.06,,,nodes,1,0,lam0.06,1,0.273361474275589,,0.054510533809661865,0.0681074857711792,,,0.06520920991897583,,
