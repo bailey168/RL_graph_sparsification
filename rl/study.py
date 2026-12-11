@@ -116,8 +116,10 @@ def gnn_tuning_mode(cfg):
     return mode
 
 
-def run_fixed_training(cfg, out_dir, label, data, sets, masks, device):
+def run_fixed_training(cfg, out_dir, label, data, sets, masks, device, seed=None):
     """Train one GNN with the fixed cfg['model'] / cfg['training'] (no Optuna) and write its outputs into out_dir.
+    seed: training seed (initialisation, shuffling, DropEdge, mask draws); None = rl.seed. Extra final-GNN seeds
+    (rl/final_gnn.py --extra-seeds) pass their own.
 
     Same files as the best trial of run_masked_study (model.pt, losses.csv, test_predictions.csv, best_trial.json,
     config.yaml), minus the study files. Returns a dict with the same keys as run_masked_study, plus 'retry'
@@ -133,11 +135,11 @@ def run_fixed_training(cfg, out_dir, label, data, sets, masks, device):
 
     # masks['train'] None = random masks (the predictor); else the agent's masks, which may remove every edge
     expect_fc = masks['train'] is None or bool(masks['train'].any())
-    model, result = fit_with_retry(build, cfg['training'], device, data.preprocessors['y'], cfg['rl']['seed'],
-                                   expect_fc=expect_fc)
+    seed = cfg['rl']['seed'] if seed is None else int(seed)
+    model, result = fit_with_retry(build, cfg['training'], device, data.preprocessors['y'], seed, expect_fc=expect_fc)
     write_best_artifacts(out_dir, None, model, result)
     with open(os.path.join(out_dir, 'config.yaml'), 'w') as f:
-        yaml.safe_dump(snapshot(cfg, label=label, gnn_tuning='fixed'), f, sort_keys=False)
+        yaml.safe_dump(snapshot(cfg, label=label, gnn_tuning='fixed', training_seed=seed), f, sort_keys=False)
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

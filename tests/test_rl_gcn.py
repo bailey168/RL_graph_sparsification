@@ -244,6 +244,36 @@ def test_rl_v6_refinement_end_to_end(tmp_path):
     proc = run_v6(tmp_path, 'refine_predictor.py', '--round', '1', lam)   # rerun: skipped, not redone
     assert proc.returncode == 0 and 'complete, skipping' in proc.stdout
 
+    # Extra final-GNN seeds on the saved agent masks (2026-12-11), for round 0 and round 1
+    import hashlib
+    digest = lambda p: hashlib.md5(p.read_bytes()).hexdigest()
+    masks_before = {d: digest(base / d / 'final' / 'stopped_masks_train.npy') for d in ('lam0.5', 'lam0.5_r1')}
+    for extra in ([lam], r1):
+        proc = run_v6(tmp_path, 'final_gnn.py', '--max-epochs', '2', '--extra-seeds', '1', '2', '--no-summary', *extra)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert 'extra seed 1' in proc.stdout and 'extra seed 2' in proc.stdout
+    for d in ('lam0.5', 'lam0.5_r1'):
+        final_dir = base / d / 'final'
+        assert digest(final_dir / 'stopped_masks_train.npy') == masks_before[d]   # masks reused, agent not rerun
+        for seed in (1, 2):
+            for f in ('model.pt', 'losses.csv', 'best_trial.json', 'config.yaml'):
+                assert (final_dir / f'seed{seed}' / f).exists(), (d, seed, f)
+            with open(final_dir / f'seed{seed}' / 'config.yaml') as f:
+                assert yaml.safe_load(f)['run']['training_seed'] == seed
+        m = json.loads((final_dir / 'metrics.json').read_text())
+        vals = [m[f'test_r2_seed{s}'] for s in (0, 1, 2)]
+        assert m['n_final_seeds'] == 3 and m['test_r2_seed0'] == m['test_r2']
+        assert m['test_r2_seeds_mean'] == pytest.approx(np.mean(vals))
+        assert m['test_r2_seeds_sd'] == pytest.approx(np.std(vals, ddof=1))
+        assert len(set(vals)) > 1   # different seeds, different models
+    results = pd.read_csv(tmp_path / 'out' / 'results.csv')
+    assert len(results) == len(results.drop_duplicates(['sparsity_lambda', 'variant']))   # rows replaced, not appended
+    assert results.set_index(results['variant'].fillna('main'))['n_final_seeds'].to_dict() == {'main': 3, 'r1': 3}
+    proc = run_v6(tmp_path, 'final_gnn.py', '--extra-seeds', '1', '2', '--no-summary', lam)   # rerun: nothing to do
+    assert proc.returncode == 0 and 'complete with every extra seed' in proc.stdout, proc.stdout + proc.stderr
+    proc = run_v6(tmp_path, 'final_gnn.py', '--extra-seeds', '0', '--no-summary', lam)   # = rl.seed: refused
+    assert proc.returncode != 0 and 'must differ from rl.seed' in proc.stderr
+
     proc = subprocess.run([sys.executable, os.path.join(ROOT, 'rl', 'summarize.py'), '--config',
                            os.path.join(ROOT, 'configs', 'rl_v6.yaml'), '--set', f'paths.output_dir={tmp_path / "out"}',
                            f'paths.export_dir={tmp_path / "export"}', f'paths.region_dir={os.path.join(ROOT, "region_names")}',
@@ -259,6 +289,16 @@ def test_rl_v6_refinement_end_to_end(tmp_path):
     assert exported.exists()
     check_table(pd.read_csv(exported), 'refine')
     assert (tmp_path / 'out' / 'summary' / 'rl_vs_topk_FC21_GF.png').exists()
+    # paired round-1 minus round-0 change over the 3 training seeds
+    assert r1row['final_n_final_seeds'] == 3 and r1row['final_test_r2_delta_n_seeds'] == 3
+    m0 = json.loads((base / 'lam0.5' / 'final' / 'metrics.json').read_text())
+    m1 = json.loads((base / 'lam0.5_r1' / 'final' / 'metrics.json').read_text())
+    deltas = [m1[f'test_r2_seed{s}'] - m0[f'test_r2_seed{s}'] for s in (0, 1, 2)]
+    assert r1row['final_test_r2_delta_vs_previous_round_mean'] == pytest.approx(np.mean(deltas))
+    assert r1row['final_test_r2_delta_vs_previous_round_sd'] == pytest.approx(np.std(deltas, ddof=1))
+    rl_results = pd.read_csv(tmp_path / 'out' / 'summary' / 'rl_results.csv')
+    assert {'test_r2_seeds_mean', 'test_r2_seeds_sd', 'n_final_seeds'} <= set(rl_results.columns)
+    check_table(rl_results, 'rl_results')
 
 
 def test_refine_skips_when_previous_agent_keeps_all(tmp_path):

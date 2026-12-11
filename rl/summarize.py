@@ -29,7 +29,9 @@ e.g. lam0.04_bs1024 for the PPO batch-size ablation); {run}/agent/ and, once tra
                                        before and after fine-tuning), the agent (greedy val keep, objective and R² under its
                                        own predictor; objective under the shared round-0 predictor from greedy_rules_*,
                                        written by rl/diagnose_removal.py), the val Jaccard of its stopped masks vs the
-                                       previous round, and the final GNN's val / test R²
+                                       previous round, and the final GNN's val / test R²; with extra final seeds
+                                       (2026-12-11) also their mean ± SD and the change vs the previous round of the
+                                       chain, paired by training seed (mean ± SD of the per-seed differences)
 rl/diagnose_removal.py adds removal_quality_* / removal_objective_* / greedy_rules_* / fixed_keep_* /
 feature_importance_* files to the same folder. Fixed-keep runs (rl.fixed_keep) and median-rule runs (rl.greedy_stop) are
 ordinary runs here (their variant tag, e.g. lam0_keep80, lam0.06_median); agent_runs_* has fixed_keep / greedy_stop.
@@ -134,12 +136,18 @@ def plot_vs_topk(cfg, fc_type, test, runs, out_path):
         if not len(sub):
             continue
         x, xerr = sub['test_keep_frac_mean'] * 100, sub['test_keep_frac_sd'] * 100
-        ax.errorbar(x, sub['test_r2'], xerr=xerr, marker='*', ls=line, ms=12, color=color, capsize=4,
-                    label=f'{name} + final {model_name}')
+        if 'test_r2_seeds_mean' in sub:   # extra final-GNN seeds (final_gnn.py --extra-seeds): mean ± SD over seeds
+            y = sub['test_r2_seeds_mean'].fillna(sub['test_r2'])
+            yerr = sub['test_r2_seeds_sd'].fillna(0.0)
+            seeds_label = ' (mean ± SD over training seeds)'
+        else:
+            y, yerr, seeds_label = sub['test_r2'], None, ''
+        ax.errorbar(x, y, xerr=xerr, yerr=yerr, marker='*', ls=line, ms=12, color=color, capsize=4,
+                    label=f'{name} + final {model_name}{seeds_label}')
         ax.errorbar(x, sub['predictor_test_r2'], xerr=xerr, marker='o', ls='--' if line == '-' else 'none', mfc='none',
                     color=color, capsize=4, alpha=0.7, label=f'{name} + frozen reward predictor')
         variants = sub['variant'] if 'variant' in sub else [None] * len(sub)
-        for xi, yi, lam, variant in zip(x, sub['test_r2'], sub['sparsity_lambda'], variants):
+        for xi, yi, lam, variant in zip(x, y, sub['sparsity_lambda'], variants):
             ax.annotate(run_label(lam, variant), (xi, yi), textcoords='offset points', xytext=(4, 6), fontsize=7,
                         color=color)
     ax.set_xlabel('Edges kept (%)  [RL: mean ± SD across test subjects]')
@@ -474,6 +482,17 @@ def mask_jaccard(a, b):
     return float(np.where(union > 0, inter / np.maximum(union, 1), 1.0).mean())
 
 
+def final_seed_values(final):
+    """{'val': {seed: R²}, 'test': {...}} from a final metrics.json; only the main run when there are no extra seeds
+    (key 'main', which only pairs with another single-seed run)."""
+    out = {}
+    for split in ('val', 'test'):
+        per = {int(k[len(f'{split}_r2_seed'):]): v for k, v in final.items()
+               if k.startswith(f'{split}_r2_seed') and k[len(f'{split}_r2_seed'):].isdigit()}
+        out[split] = per or {'main': final.get(f'{split}_r2')}
+    return out
+
+
 def refine_table(cfg, fc_type, test, out_dir):
     """refine_{FC}_{TEST}.csv (see the module docstring); None if there are no refinement rounds."""
     runs = agent_runs(cfg, fc_type, test)
@@ -488,7 +507,7 @@ def refine_table(cfg, fc_type, test, out_dir):
     rules = pd.read_csv(rules_path) if os.path.exists(rules_path) else None
     rows = []
     for lam, by_round in sorted(rounds.items()):
-        prev_masks = None
+        prev_masks, prev_final = None, None
         for r in sorted(by_round):
             variant = by_round[r]
             tag = run_tag(lam, variant)
@@ -520,6 +539,23 @@ def refine_table(cfg, fc_type, test, out_dir):
             if final:
                 row.update(final_val_r2=final.get('val_r2'), final_test_r2=final.get('test_r2'),
                            final_test_keep_frac_mean=final.get('test_keep_frac_mean'))
+                for key in ('n_final_seeds', 'val_r2_seeds_mean', 'val_r2_seeds_sd', 'test_r2_seeds_mean',
+                            'test_r2_seeds_sd'):
+                    if key in final:
+                        row[f'final_{key}'] = final[key]
+                # round r minus round r-1 of the same chain, paired by training seed (seeds both rounds have)
+                seeds_r = final_seed_values(final)
+                if prev_final is not None:
+                    prev_seeds = final_seed_values(prev_final)
+                    for split in ('val', 'test'):
+                        common = sorted(set(seeds_r[split]) & set(prev_seeds[split]))
+                        d = np.array([seeds_r[split][k] - prev_seeds[split][k] for k in common])
+                        if len(d):
+                            row[f'final_{split}_r2_delta_vs_previous_round_mean'] = float(d.mean())
+                            row[f'final_{split}_r2_delta_vs_previous_round_sd'] = (float(d.std(ddof=1)) if len(d) > 1
+                                                                                   else float('nan'))
+                            row[f'final_{split}_r2_delta_n_seeds'] = len(d)
+            prev_final = final
             masks_path = os.path.join(final_dir, 'stopped_masks_val.npy')
             masks = np.load(masks_path) if os.path.exists(masks_path) else None
             if masks is not None and prev_masks is not None and masks.shape == prev_masks.shape:
@@ -530,7 +566,8 @@ def refine_table(cfg, fc_type, test, out_dir):
     df.to_csv(os.path.join(out_dir, f'refine_{fc_type}_{test}.csv'), index=False)
     cols = ['sparsity_lambda', 'round', 'predictor_val_agent_r2_after', 'agent_val_keep_frac_mean',
             'agent_val_gain_vs_keep_all', 'round0_predictor_val_gain_vs_keep_all', 'val_mask_jaccard_vs_previous_round',
-            'final_val_r2', 'final_test_r2']
+            'final_val_r2', 'final_test_r2', 'final_n_final_seeds', 'final_test_r2_seeds_mean', 'final_test_r2_seeds_sd',
+            'final_test_r2_delta_vs_previous_round_mean', 'final_test_r2_delta_vs_previous_round_sd']
     print(f"Refinement rounds ({fc_type} {test}):")
     print(df[[c for c in cols if c in df]].round(4).to_string(index=False))
     return df

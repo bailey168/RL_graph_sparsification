@@ -352,7 +352,10 @@ Risks: the agent may learn to STOP at once (a valid finding, but no sparse graph
 - [x] ~~Refinement rounds (predictor ↔ agent), deferred~~ redesigned for RL v6 (2026-12-10), see "Change (2026-12-10)"
 - [x] RL v6 code (2026-12-10): GCN predictor / final GNN / policy trunk, refinement rounds, `jobs/batch_2026-12-10.sh`.
   382 fast tests + slow pass
-- [ ] Run `jobs/batch_2026-12-10.sh` on the cluster
+- [x] Ran `jobs/batch_2026-12-10.sh` (results pulled 2026-12-10, commit 322346d). See "Results (2026-12-10): RL v6"
+- [x] Extra final-GNN seeds code + `jobs/batch_2026-12-11.sh` (2026-12-11)
+- [ ] Run `jobs/batch_2026-12-11.sh` on the cluster (2 extra seeds × 12 final GNNs, 3 lanes, ~1–1.3 h)
+- [ ] Later batch (user): top-K GCN res with 5 training seeds on the RL split (split seed 0)
 
 ## Results and diagnosis (2026-12-06)
 **Top-K check, lr 0.001, GF keep 1.0** (seeds that collapsed at lr 0.005):
@@ -1133,3 +1136,57 @@ Estimated: predictor ~20 min; 12 agents ~0.5–1 h each (dense GCN policy and pr
 12 final GNNs ~15 min; 6 predictor fine-tunes ~10 min → ~10–16 GPU-h, **~6–9 h** wall-clock with 2 lanes (~17–20 h if
 agents run at v5 speed). The smoke run's seconds per iteration confirms it. Not included: the pending v5 λ 0.07 / 0.08
 rerun.
+
+## Results (2026-12-10): RL v6, GCN + refinement (`code_outputs/rl_ppo_v6`, one PPO seed, one final-GNN seed)
+All 12 runs finished; GCN agents took 10–21 min each (v5 GATv2 ~2.3 h), final GNNs 3–10 min.
+- **GCN reward predictor:** full-graph test R² 0.084, empty 0.030. No better than the GATv2 predictor (0.087), although
+  the top-K GCN beats the top-K GATv2: mask-augmented training costs it.
+- **Round 0 λ curve** (final GNN test R², keep): 0.04 0.106 (92%), 0.05 0.099 (85%), 0.06 0.099 (83%), 0.07 0.087
+  (65%), 0.08 0.077 (59%), 0.1 0.053 (25%). Top-K GCN res, 5-split mean: 0.105 (100%), 0.101 (80%), 0.102 (60%),
+  0.094 (40%), 0.084 (20%). RL ≈ top-K at ≥ 80% keep, below it when pruning deeper. The top-K split-0 single seed is an
+  outlier at keep 1.0 (0.0895 < its own 0.8 run, 0.0983), so it can't serve as the matched reference yet.
+- **Refinement does not help (one seed).** Final GNN test R² for rounds 0 / 1 / 2:
+  - λ 0.04: 0.106 / 0.098 / 0.098 (keep 92 / 89 / 87%);
+  - λ 0.06: 0.099 / 0.091 / 0.084 (keep 83 / 70 / 68%);
+  - λ 0.08: 0.077 / 0.081 / 0.085 (keep 59 / 61 / 60%).
+
+  At matched keep, the refined runs fall on the round-0 λ curve. The λ 0.08 gain starts from a weak round 0 (its
+  final GNN stopped at epoch 122 vs ~190 elsewhere).
+- **Why:** fine-tuning made the predictor slightly worse on val everywhere (λ 0.06 r1: agent masks 0.087 → 0.085, full
+  0.087 → 0.083); `fit` never compares with the starting weights. Agents exploit their own predictor: gain vs keep-all
+  under it −0.010 → −0.016 → −0.017 (λ 0.06), under the round-0 predictor −0.010 → −0.010 → −0.006. Removal order falls
+  below random by round 2 (AUC 0.050–0.056 vs random 0.063, weakest-|FC|-first 0.076). Keep levels become more
+  personal (λ 0.06 keep SD 0.07 → 0.27).
+- **Removal order and STOP:** round-0 AUC 0.058–0.068 (≈ random). With z only, the policy barely follows |FC| (excess
+  over random vs top-K 0.01–0.06). One fixed weakest-|FC|-first level beats every agent's STOP. Masks are still more
+  uniform than top-K (pairwise Jaccard 0.60–0.66 vs 0.47).
+- The λ 0.04 round-0 final GNN reached the 300-epoch cap (best epoch 264).
+
+## Change (2026-12-11): extra final-GNN seeds (user request)
+Why: seed noise (~0.005–0.008 test R²) is as large as the round-to-round changes above.
+- `rl/final_gnn.py --extra-seeds 1 2`: trains more seeds of a finished final GNN on its saved
+  `stopped_masks_*.npy` (the agent is not rerun), into `final/seed{s}/`.
+  - `rl/study.py:run_fixed_training(seed=)`.
+  - `metrics.json` gains `{train,val,test}_r2_seed{s}` (main run = seed rl.seed), `{val,test}_r2_seeds_mean` / `_sd`,
+    `n_final_seeds`, `final_seeds`.
+  - The run's `results.csv` row is replaced (file-locked), not appended.
+  - Resumable; seeds equal to rl.seed are refused.
+- `rl/summarize.py`: `refine_*.csv` gains the seed mean ± SD and **the round-to-round change paired by training seed**
+  (`final_{val,test}_r2_delta_vs_previous_round_mean/_sd`); `rl_vs_topk` plots RL as mean ± SD over seeds.
+- `jobs/batch_2026-12-11.sh` (updated 2026-12-11, user request: 3 lanes):
+  - Smoke on a copy of the λ 0.1 final (no seed folders left in real runs).
+  - **3 lanes** (`LANES=3|2|1`, `GPU_A/B/C`), balanced longest-first on the measured v6 times: 50 / 54 / 51 GPU-min for
+    2 seeds.
+  - Then a **completion pass**: all 12 runs again, one at a time, alone on the GPU. Finished seeds are skipped in
+    seconds, so it trains exactly what is missing, including runs a killed lane never reached. Still-incomplete runs go
+    to `FAILED.txt`.
+  - Then the summary and the participant check.
+  - Measured 155 GPU-min in total → ~1–1.3 h with 3 lanes on one GPU (a third process slows each run ~1.1–1.5×), vs
+    ~1.3–1.6 h with 2.
+  - Dry-run tested: transient failure, persistent failure, killed lane; all lane modes cover the same 12 runs.
+  Top-K seeds are not included (user: 5 seeds of the top-K GCN in a later batch).
+- Tests: `tests/test_rl_gcn.py` end-to-end (masks byte-identical, seed folders and configs, mean/SD, row replaced,
+  rerun skip, rl.seed refused, paired Δ in `refine_*.csv`, export guard).
+```bash
+bash jobs/batch_2026-12-11.sh 2>&1 | tee ../batch_2026-12-11.out
+```
